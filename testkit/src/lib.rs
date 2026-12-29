@@ -1,0 +1,541 @@
+//! For the tests and the fuzz targets: a folder in memory that can be stopped at any moment, and a
+//! simple model of what a store has to answer.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::io;
+use std::rc::Rc;
+
+use minikv::error::{Error, Result};
+use minikv::folder::{DataFile, Folder};
+use minikv::store::{self, Batch, Writer};
+
+/// Small random numbers from a seed, always the same ones.
+pub struct Dice(u64);
+
+impl Dice {
+    pub fn new(seed: u64) -> Dice {
+        Dice(seed)
+    }
+
+    pub fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((z ^ (z >> 31)) % n.max(1) as u64) as usize
+    }
+}
+
+#[derive(Clone)]
+enum Op {
+    Write(usize, Vec<u8>),
+    Size(usize),
+}
+
+impl Op {
+    fn apply(&self, bytes: &mut Vec<u8>) {
+        match self {
+            Op::Write(at, new) => {
+                if bytes.len() < at + new.len() {
+                    bytes.resize(at + new.len(), 0);
+                }
+                bytes[*at..at + new.len()].copy_from_slice(new);
+            }
+            Op::Size(size) => bytes.resize(*size, 0),
+        }
+    }
+}
+
+/// `seen` is what programs read, `safe` is what is left after the power fails.
+#[derive(Clone, Default)]
+struct Node {
+    seen: Vec<u8>,
+    safe: Vec<u8>,
+    waiting: Vec<Op>,
+}
+
+#[derive(Clone)]
+enum NameOp {
+    Set(String, usize),
+    Rename(String, String),
+    Remove(String),
+}
+
+impl NameOp {
+    fn apply(&self, names: &mut BTreeMap<String, usize>) {
+        match self {
+            NameOp::Set(name, node) => {
+                names.insert(name.clone(), *node);
+            }
+            NameOp::Rename(from, to) => {
+                if let Some(node) = names.remove(from) {
+                    names.insert(to.clone(), node);
+                }
+            }
+            NameOp::Remove(name) => {
+                names.remove(name);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// The program is stopped: this step is done in part, and none after it.
+    Stop,
+    /// This step is done in part and fails. The next ones work.
+    Fail,
+    /// The disk is full from this step on: writes that need room fail.
+    Full,
+}
+
+#[derive(Default)]
+struct World {
+    nodes: Vec<Node>,
+    seen: BTreeMap<String, usize>,
+    safe: BTreeMap<String, usize>,
+    waiting: Vec<NameOp>,
+    /// Steps that still work, then what happens, and how much of that step is still done.
+    trouble: Option<(usize, Trouble, usize)>,
+    stopped: bool,
+    full: bool,
+    steps: usize,
+}
+
+enum Step {
+    Do,
+    Part(usize),
+}
+
+impl World {
+    /// Counts one step that changes something.
+    fn step(&mut self, needs_room: bool) -> io::Result<Step> {
+        if self.stopped {
+            return Err(io::Error::other("stopped"));
+        }
+        self.steps += 1;
+        if let Some((left, trouble, part)) = &mut self.trouble {
+            if *left > 0 {
+                *left -= 1;
+            } else {
+                let (trouble, part) = (*trouble, *part);
+                self.trouble = None;
+                match trouble {
+                    Trouble::Stop => self.stopped = true,
+                    Trouble::Fail => {}
+                    Trouble::Full => self.full = true,
+                }
+                if trouble != Trouble::Full {
+                    return Ok(Step::Part(part));
+                }
+            }
+        }
+        if self.full && needs_room {
+            return Ok(Step::Part(7));
+        }
+        Ok(Step::Do)
+    }
+
+    fn change(&mut self, node: usize, op: Op) {
+        op.apply(&mut self.nodes[node].seen);
+        self.nodes[node].waiting.push(op);
+    }
+
+    fn change_name(&mut self, op: NameOp) -> io::Result<()> {
+        if let Step::Part(_) = self.step(false)? {
+            return Err(io::Error::other("trouble with a name"));
+        }
+        op.apply(&mut self.seen);
+        self.waiting.push(op);
+        Ok(())
+    }
+}
+
+/// A folder in memory. Clones are the same folder.
+#[derive(Clone, Default)]
+pub struct Sim(Rc<RefCell<World>>);
+
+pub struct SimFile(Sim, usize);
+
+impl std::fmt::Debug for Sim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (name, bytes) in self.all() {
+            write!(f, "{name}: {} ", bytes.escape_ascii())?;
+        }
+        Ok(())
+    }
+}
+
+impl Sim {
+    pub fn trouble(&self, after: usize, what: Trouble, part: usize) {
+        self.0.borrow_mut().trouble = Some((after, what, part));
+    }
+
+    /// The program is gone, a new one can start. What was written is still seen.
+    pub fn restart(&self) {
+        let mut w = self.0.borrow_mut();
+        w.stopped = false;
+        w.full = false;
+        w.trouble = None;
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.0.borrow().stopped
+    }
+
+    pub fn steps(&self) -> usize {
+        self.0.borrow().steps
+    }
+
+    /// The power fails: of what wasn't synced, any sectors may be there or not.
+    pub fn power_cut(&self, dice: &mut Dice) {
+        let mut w = self.0.borrow_mut();
+        let keep_all = dice.below(4) == 0;
+        for node in &mut w.nodes {
+            for op in std::mem::take(&mut node.waiting) {
+                match op {
+                    Op::Size(_) => {
+                        if keep_all || dice.below(2) == 0 {
+                            op.apply(&mut node.safe);
+                        }
+                    }
+                    Op::Write(at, bytes) => {
+                        let mut from = 0;
+                        while from < bytes.len() {
+                            let to = bytes.len().min(from + 512 - (at + from) % 512);
+                            if keep_all || dice.below(2) == 0 {
+                                let part = bytes[from..to].to_vec();
+                                Op::Write(at + from, part).apply(&mut node.safe);
+                            }
+                            from = to;
+                        }
+                    }
+                }
+            }
+            node.seen = node.safe.clone();
+        }
+        let waiting = std::mem::take(&mut w.waiting);
+        let done = if keep_all {
+            waiting.len()
+        } else {
+            dice.below(waiting.len() + 1)
+        };
+        for op in &waiting[..done] {
+            op.apply(&mut w.safe);
+        }
+        w.seen = w.safe.clone();
+        drop(w);
+        self.restart();
+    }
+
+    pub fn read(&self, name: &str) -> Option<Vec<u8>> {
+        let w = self.0.borrow();
+        w.seen.get(name).map(|&n| w.nodes[n].seen.clone())
+    }
+
+    /// Puts a file there from outside.
+    pub fn put(&self, name: &str, bytes: Vec<u8>) {
+        let mut w = self.0.borrow_mut();
+        w.nodes.push(Node {
+            seen: bytes.clone(),
+            safe: bytes,
+            waiting: Vec::new(),
+        });
+        let node = w.nodes.len() - 1;
+        w.seen.insert(name.into(), node);
+        w.safe.insert(name.into(), node);
+    }
+
+    pub fn delete(&self, name: &str) {
+        let mut w = self.0.borrow_mut();
+        w.seen.remove(name);
+        w.safe.remove(name);
+    }
+
+    pub fn all(&self) -> BTreeMap<String, Vec<u8>> {
+        let w = self.0.borrow();
+        w.seen
+            .iter()
+            .map(|(name, &n)| (name.clone(), w.nodes[n].seen.clone()))
+            .collect()
+    }
+}
+
+impl Folder for Sim {
+    type File = SimFile;
+
+    fn lock(&self, _alone: bool) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn unlock(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn open(&self, name: &str, _write: bool) -> io::Result<Option<SimFile>> {
+        let w = self.0.borrow();
+        Ok(w.seen.get(name).map(|&n| SimFile(self.clone(), n)))
+    }
+
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        Ok(self.0.borrow().seen.contains_key(name))
+    }
+
+    fn create(&self, name: &str) -> io::Result<SimFile> {
+        let mut w = self.0.borrow_mut();
+        w.nodes.push(Node::default());
+        let node = w.nodes.len() - 1;
+        w.change_name(NameOp::Set(name.into(), node))?;
+        Ok(SimFile(self.clone(), node))
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.0
+            .borrow_mut()
+            .change_name(NameOp::Rename(from.into(), to.into()))
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.0.borrow_mut().change_name(NameOp::Remove(name.into()))
+    }
+
+    fn is_current(&self, name: &str, file: &SimFile) -> io::Result<bool> {
+        Ok(self.0.borrow().seen.get(name) == Some(&file.1))
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        let mut w = self.0.borrow_mut();
+        if let Step::Part(_) = w.step(false)? {
+            return Err(io::Error::other("trouble syncing the folder"));
+        }
+        for op in std::mem::take(&mut w.waiting) {
+            op.apply(&mut w.safe);
+        }
+        Ok(())
+    }
+
+    fn sync_parents(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl DataFile for SimFile {
+    fn size(&self) -> io::Result<u64> {
+        Ok(self.0 .0.borrow().nodes[self.1].seen.len() as u64)
+    }
+
+    fn read_at(&self, buf: &mut [u8], at: u64) -> io::Result<usize> {
+        let w = self.0 .0.borrow();
+        let bytes = &w.nodes[self.1].seen;
+        let from = bytes.len().min(at as usize);
+        let len = buf.len().min(bytes.len() - from);
+        buf[..len].copy_from_slice(&bytes[from..from + len]);
+        Ok(len)
+    }
+
+    fn write_at(&self, bytes: &[u8], at: u64) -> io::Result<()> {
+        let mut w = self.0 .0.borrow_mut();
+        let grows = w.nodes[self.1].seen.len() < at as usize + bytes.len();
+        match w.step(grows)? {
+            Step::Do => {
+                w.change(self.1, Op::Write(at as usize, bytes.to_vec()));
+                Ok(())
+            }
+            Step::Part(part) => {
+                let part = part % (bytes.len() + 1);
+                w.change(self.1, Op::Write(at as usize, bytes[..part].to_vec()));
+                Err(io::ErrorKind::StorageFull.into())
+            }
+        }
+    }
+
+    fn set_size(&self, size: u64) -> io::Result<()> {
+        let mut w = self.0 .0.borrow_mut();
+        if let Step::Part(_) = w.step(false)? {
+            return Err(io::Error::other("trouble setting the size"));
+        }
+        w.change(self.1, Op::Size(size as usize));
+        Ok(())
+    }
+
+    /// After a failed sync, nobody writes the old changes any more, though they are still seen, and
+    /// the next sync says that all is well. That is how Linux does it.
+    fn sync(&self) -> io::Result<()> {
+        let mut w = self.0 .0.borrow_mut();
+        let step = w.step(false)?;
+        let stopped = w.stopped;
+        let node = &mut w.nodes[self.1];
+        let waiting = std::mem::take(&mut node.waiting);
+        if let Step::Part(part) = step {
+            if stopped || part % 2 == 1 {
+                node.waiting = waiting;
+            }
+            return Err(io::Error::other("trouble syncing"));
+        }
+        for op in waiting {
+            op.apply(&mut node.safe);
+        }
+        Ok(())
+    }
+}
+
+/// What a store has to answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Model {
+    pub writes: u64,
+    pub pairs: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+impl Model {
+    pub fn put(&mut self, key: &[u8], value: &[u8]) {
+        self.writes += 1;
+        self.pairs.insert(key.to_vec(), value.to_vec());
+    }
+
+    pub fn del(&mut self, key: &[u8]) {
+        self.writes += 1;
+        self.pairs.remove(key);
+    }
+
+    /// Everything the store in this folder answers. Fails if two ways to ask disagree.
+    pub fn read(folder: &Sim) -> Result<Model> {
+        let mut listed = Vec::new();
+        store::scan(folder, &mut |key, value| {
+            listed.push((key.to_vec(), value.to_vec()));
+            Ok(())
+        })?;
+        assert!(listed.windows(2).all(|w| w[0].0 < w[1].0), "wrong order");
+        for (key, value) in &listed {
+            assert_eq!(store::get(folder, key)?.as_ref(), Some(value));
+        }
+        let writes = match folder.exists(store::DATA) {
+            Ok(true) => Writer::open(folder)?.writes(),
+            _ => 0,
+        };
+        Ok(Model {
+            writes,
+            pairs: listed.into_iter().collect(),
+        })
+    }
+}
+
+/// One thing to do with a store.
+#[derive(Clone, Debug)]
+pub enum Act {
+    /// Changes that are written together. `None` deletes.
+    Write(Vec<(Vec<u8>, Option<Vec<u8>>)>),
+    Compact,
+    /// The writer goes and a new one comes.
+    Reopen,
+    /// Something happens after so many steps on the disk. Then the power fails, or not.
+    Trouble {
+        after: usize,
+        what: Trouble,
+        part: usize,
+        power: bool,
+    },
+}
+
+pub fn batch_of(changes: &[(Vec<u8>, Option<Vec<u8>>)], model: &mut Model) -> Batch {
+    let mut batch = Batch::default();
+    for (key, value) in changes {
+        match value {
+            Some(value) => {
+                batch.put(key, value);
+                model.put(key, value);
+            }
+            None => {
+                batch.del(key);
+                model.del(key);
+            }
+        }
+    }
+    batch
+}
+
+/// Carries out all of it, with every stop and failure, and checks after each of them that what was
+/// promised is there, and nothing half. Leaves a store in peace and returns what is in it.
+pub fn run(sim: &Sim, acts: &[Act], seed: u64) -> Model {
+    let mut dice = Dice::new(seed);
+    let mut model = Model::default();
+    let mut writer: Option<Writer<'_, Sim>> = None;
+    let mut power_next = false;
+    let mut sync_may_lie = false;
+    for act in acts {
+        let mut after = model.clone();
+        let done: Result<()> = match act {
+            Act::Reopen => {
+                writer = None;
+                Ok(())
+            }
+            Act::Trouble {
+                after,
+                what,
+                part,
+                power,
+            } => {
+                sim.trouble(*after, *what, *part);
+                power_next = *power;
+                sync_may_lie |= *what == Trouble::Fail;
+                Ok(())
+            }
+            Act::Write(changes) => {
+                let batch = batch_of(changes, &mut after);
+                opened(sim, &mut writer).and_then(|w| w.write(&batch))
+            }
+            Act::Compact => opened(sim, &mut writer).and_then(|w| w.compact()),
+        };
+        match done {
+            Ok(()) => {
+                if let Some(writer) = &writer {
+                    assert_eq!(writer.writes(), after.writes);
+                }
+                model = after;
+            }
+            Err(Error::Damaged(what)) => panic!("nothing was damaged, but it says: {what}"),
+            Err(_) => {
+                // Either the change is there whole, or not at all.
+                writer = None;
+                restart(sim, power_next, &mut dice);
+                let there = Model::read(sim).expect("the store works after a stop");
+                assert!(
+                    there == model || there == after,
+                    "promised {model:?}, was doing {after:?}, there is {there:?}"
+                );
+                // What was shown once stays, also if the power fails now. Only after a failed sync
+                // nobody can know: then what wasn't promised may go once more.
+                sim.power_cut(&mut dice);
+                let now = Model::read(sim).expect("the store still works");
+                assert!(
+                    now == there || (sync_may_lie && now == model),
+                    "{there:?} was shown, then the power failed: {now:?}"
+                );
+                model = now;
+                sync_may_lie = false;
+            }
+        }
+    }
+    drop(writer);
+    sim.power_cut(&mut dice);
+    assert_eq!(Model::read(sim).expect("the store works at the end"), model);
+    model
+}
+
+fn restart(sim: &Sim, power: bool, dice: &mut Dice) {
+    if power {
+        sim.power_cut(dice);
+    } else {
+        sim.restart();
+    }
+}
+
+fn opened<'s, 'w>(
+    sim: &'s Sim,
+    writer: &'w mut Option<Writer<'s, Sim>>,
+) -> Result<&'w mut Writer<'s, Sim>> {
+    if writer.is_none() {
+        *writer = Some(Writer::open(sim)?);
+    }
+    Ok(writer.as_mut().unwrap())
+}

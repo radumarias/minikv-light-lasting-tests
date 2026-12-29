@@ -1,0 +1,503 @@
+//! The real program, the way the user calls it.
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::Duration;
+
+const PROGRAM: &str = env!("CARGO_BIN_EXE_minikv");
+
+struct Shop {
+    _temp: tempfile::TempDir,
+    dir: PathBuf,
+}
+
+fn shop() -> Shop {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("shop");
+    Shop { _temp: temp, dir }
+}
+
+impl Shop {
+    fn command(&self, args: &[&[u8]]) -> Command {
+        let mut command = Command::new(PROGRAM);
+        command
+            .arg(&self.dir)
+            .args(args.iter().map(|a| OsStr::from_bytes(a)));
+        command
+    }
+
+    fn run(&self, args: &[&[u8]]) -> (i32, Vec<u8>) {
+        answer(self.command(args).stdin(Stdio::null()).output().unwrap())
+    }
+
+    /// For arguments without a space in them.
+    fn say(&self, line: &str) -> (i32, String) {
+        let args: Vec<&[u8]> = line.split(' ').map(str::as_bytes).collect();
+        let (code, out) = self.run(&args);
+        (code, String::from_utf8(out).unwrap())
+    }
+
+    fn load(&self, input: &[u8]) -> (i32, Vec<u8>) {
+        let mut child = self
+            .command(&[b"load"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let input = input.to_vec();
+        // It may stop reading before the end.
+        let feeder = thread::spawn(move || drop(stdin.write_all(&input)));
+        let output = child.wait_with_output().unwrap();
+        feeder.join().unwrap();
+        answer(output)
+    }
+
+    fn data(&self) -> PathBuf {
+        self.dir.join("minikv.data")
+    }
+}
+
+fn answer(output: Output) -> (i32, Vec<u8>) {
+    let code = output.status.code().expect("it ended by itself");
+    let quiet = output.stderr.is_empty();
+    assert_eq!(quiet, code < 2, "messages exactly when there is trouble");
+    (code, output.stdout)
+}
+
+fn oks(range: std::ops::RangeInclusive<u64>) -> String {
+    range.map(|n| format!("ok {n}\n")).collect()
+}
+
+fn ok(text: &str) -> (i32, String) {
+    (0, text.into())
+}
+
+#[test]
+fn the_example() {
+    let shop = shop();
+    assert_eq!(shop.say("put milk 2"), ok("ok 1\n"));
+    assert_eq!(shop.say("get milk"), ok("2\n"));
+    assert_eq!(shop.say("put milk 3"), ok("ok 2\n"));
+    assert_eq!(shop.say("put bread 1"), ok("ok 3\n"));
+    assert_eq!(shop.say("scan"), ok("bread\t1\nmilk\t3\n"));
+    assert_eq!(shop.say("del milk"), ok("ok 4\n"));
+    assert_eq!(shop.say("del milk"), ok("ok 5\n"));
+    assert_eq!(shop.say("get milk"), (1, "".into()));
+    assert_eq!(shop.say("compact"), ok("ok 5\n"));
+    assert_eq!(shop.say("scan"), ok("bread\t1\n"));
+    assert_eq!(shop.say("put eggs 6"), ok("ok 6\n"));
+}
+
+#[test]
+fn reading_makes_no_folder() {
+    let shop = shop();
+    assert_eq!(shop.say("get milk"), (1, "".into()));
+    assert_eq!(shop.say("scan"), ok(""));
+    assert!(!shop.dir.exists());
+    fs::create_dir(&shop.dir).unwrap();
+    assert_eq!(shop.say("get milk"), (1, "".into()));
+    assert_eq!(shop.say("scan"), ok(""));
+    assert_eq!(fs::read_dir(&shop.dir).unwrap().count(), 0);
+}
+
+#[test]
+fn every_writer_makes_the_folder() {
+    for (say, answer) in [("del a", "ok 1\n"), ("compact", "ok 0\n"), ("load", "")] {
+        let shop = shop();
+        assert_eq!(shop.say(say), ok(answer));
+        assert!(shop.data().exists());
+    }
+}
+
+#[test]
+fn other_files_in_the_folder_stay() {
+    let shop = shop();
+    fs::create_dir(&shop.dir).unwrap();
+    let mine = ["data", "minikv", "log", "minikv.txt", "a.tmp"];
+    for name in mine {
+        fs::write(shop.dir.join(name), name).unwrap();
+    }
+    assert_eq!(shop.say("get a"), (1, "".into()));
+    assert_eq!(shop.say("put a 1"), ok("ok 1\n"));
+    assert_eq!(shop.say("compact"), ok("ok 1\n"));
+    for name in mine {
+        assert_eq!(fs::read_to_string(shop.dir.join(name)).unwrap(), name);
+    }
+}
+
+#[test]
+fn wrong_commands_do_nothing() {
+    let shop = shop();
+    let long_key = vec![b'k'; 1025];
+    let wrong: &[&[&[u8]]] = &[
+        &[],
+        &[b"put"],
+        &[b"put", b"a"],
+        &[b"put", b"a", b"b", b"c"],
+        &[b"put", b"", b"b"],
+        &[b"put", &long_key, b"b"],
+        &[b"del"],
+        &[b"del", b""],
+        &[b"del", &long_key],
+        &[b"del", b"a", b"b"],
+        &[b"get"],
+        &[b"get", b""],
+        &[b"get", &long_key],
+        &[b"get", b"a", b"b"],
+        &[b"scan", b"a"],
+        &[b"compact", b"a"],
+        &[b"load", b"a"],
+        &[b"PUT", b"a", b"b"],
+        &[b""],
+    ];
+    for args in wrong {
+        assert_eq!(shop.run(args), (2, vec![]), "{args:?}");
+    }
+    assert!(!shop.dir.exists());
+    assert_eq!(answer(Command::new(PROGRAM).output().unwrap()).0, 2);
+}
+
+#[test]
+fn any_bytes() {
+    let shop = shop();
+    let key = b"a key\twith\n\xff\x01 -- all";
+    let value = b"\xfe\n\tx \r\n";
+    assert_eq!(shop.run(&[b"put", key, value]), (0, b"ok 1\n".to_vec()));
+    assert_eq!(shop.run(&[b"put", b"--help", b""]), (0, b"ok 2\n".to_vec()));
+    assert_eq!(shop.run(&[b"get", key]), (0, [&value[..], b"\n"].concat()));
+    assert_eq!(shop.run(&[b"get", b"--help"]), (0, b"\n".to_vec()));
+    let list = [b"--help\t\n", &key[..], b"\t", value, b"\n"].concat();
+    assert_eq!(shop.run(&[b"scan"]), (0, list));
+}
+
+#[test]
+fn the_biggest_sizes() {
+    let shop = shop();
+    let key = vec![b'k'; 1024];
+    let value: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
+    let value: Vec<u8> = value
+        .into_iter()
+        .map(|b| if b == b'\n' { 0 } else { b })
+        .collect();
+    let line = [b"put ", &key[..], b" ", &value, b"\n"].concat();
+    let input = [&line[..], b"put b c\n"].concat();
+    assert_eq!(shop.load(&input), (0, oks(1..=2).into()));
+    assert_eq!(shop.run(&[b"get", &key]), (0, [&value[..], b"\n"].concat()));
+
+    let one_more = [b"put a 1\nput ", &key[..], b" ", &value, b"x\nput d e\n"].concat();
+    assert_eq!(shop.load(&one_more), (2, oks(3..=3).into()));
+    let endless = vec![b'x'; 5_000_000];
+    assert_eq!(shop.load(&endless), (2, vec![]));
+    assert_eq!(shop.run(&[b"get", &key]), (0, [&value[..], b"\n"].concat()));
+    assert_eq!(shop.say("get d"), (1, "".into()));
+}
+
+#[test]
+fn lines_for_load() {
+    let shop = shop();
+    let input = b"put a 1\nput b  two  words \nput c \ndel a\ndel nothing\ncompact\nput d\ty x\r\nput e last";
+    let expected = "ok 1\nok 2\nok 3\nok 4\nok 5\nok 5\nok 6\nok 7\n";
+    assert_eq!(shop.load(input), (0, expected.into()));
+    assert_eq!(
+        shop.run(&[b"scan"]).1,
+        b"b\t two  words \nc\t\nd\ty\tx\r\ne\tlast\n"
+    );
+}
+
+#[test]
+fn load_stops_at_a_wrong_line() {
+    let long_del = format!("del {}", "k".repeat(1025));
+    for wrong in [
+        "",
+        " ",
+        "put",
+        "put ",
+        "put a",
+        "put  a",
+        "del",
+        "del ",
+        "del a b",
+        "del a ",
+        "get a",
+        "compact ",
+        "Put a b",
+        " put a b",
+        "compact\r",
+        &long_del,
+    ] {
+        let shop = shop();
+        let input = format!("put x 1\nput y 2\n{wrong}\nput z 3\n");
+        assert_eq!(
+            shop.load(input.as_bytes()),
+            (2, oks(1..=2).into()),
+            "{wrong:?}"
+        );
+        assert_eq!(shop.say("scan"), ok("x\t1\ny\t2\n"), "{wrong:?}");
+    }
+}
+
+#[test]
+fn load_answers_before_it_waits() {
+    let shop = shop();
+    let mut child = shop
+        .command(&[b"load"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut answers = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut next = || answers.next().unwrap().unwrap();
+    // One line and the start of the next: the first one is answered all the same.
+    stdin.write_all(b"put a 1\nput b").unwrap();
+    assert_eq!(next(), "ok 1");
+    // While it waits, others can read, write and compact.
+    assert_eq!(shop.say("get a"), ok("1\n"));
+    assert_eq!(shop.say("put a 2"), ok("ok 2\n"));
+    stdin.write_all(b" 3\nput c 4\n").unwrap();
+    assert_eq!((next(), next()), ("ok 3".into(), "ok 4".into()));
+    assert_eq!(shop.say("compact"), ok("ok 4\n"));
+    stdin.write_all(b"del c\ncompact\n").unwrap();
+    assert_eq!((next(), next()), ("ok 5".into(), "ok 5".into()));
+    drop(stdin);
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    assert_eq!(shop.say("scan"), ok("a\t2\nb\t3\n"));
+}
+
+#[test]
+fn many_at_once_lose_nothing() {
+    let shop = shop();
+    let numbers: Vec<u64> = thread::scope(|scope| {
+        let writers: Vec<_> = (0..6)
+            .map(|w| {
+                let shop = &shop;
+                scope.spawn(move || {
+                    let mut numbers = Vec::new();
+                    for i in 0..15 {
+                        let (code, out) = if w == 0 {
+                            shop.load(format!("put k{w}-{i} {i}\n").as_bytes())
+                        } else {
+                            shop.run(&[
+                                b"put",
+                                format!("k{w}-{i}").as_bytes(),
+                                i.to_string().as_bytes(),
+                            ])
+                        };
+                        assert_eq!(code, 0);
+                        let out = String::from_utf8(out).unwrap();
+                        numbers.push(out.trim()[3..].parse().unwrap());
+                        if i % 5 == w % 5 {
+                            assert_eq!(shop.say("compact").0, 0);
+                        }
+                        let i = i.to_string();
+                        assert_eq!(shop.say(&format!("get k{w}-{i}")), ok(&format!("{i}\n")));
+                    }
+                    numbers
+                })
+            })
+            .collect();
+        writers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap())
+            .collect()
+    });
+    let mut sorted = numbers;
+    sorted.sort();
+    assert_eq!(sorted, (1..=90).collect::<Vec<u64>>());
+    assert_eq!(shop.say("scan").1.lines().count(), 90);
+}
+
+#[test]
+fn killed_at_any_moment() {
+    let shop = shop();
+    let mut promised = BTreeMap::new();
+    let mut last = 0u64;
+    for round in 0..25u64 {
+        let mut child = shop
+            .command(&[b"load"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let line = move |i: u64| match i % 50 {
+            49 => "compact\n".to_string(),
+            _ => format!("put key{} {round}-{i}\n", i % 37),
+        };
+        let feeder = thread::spawn(move || {
+            for i in 0.. {
+                if stdin.write_all(line(i).as_bytes()).is_err() {
+                    return;
+                }
+            }
+        });
+        thread::sleep(Duration::from_millis(5 + round * 3));
+        child.kill().unwrap();
+        let mut out = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        child.wait().unwrap();
+        feeder.join().unwrap();
+
+        let whole = &out[..out.rfind('\n').map_or(0, |i| i + 1)];
+        let answered = whole.lines().count() as u64;
+        for (i, answer) in whole.lines().enumerate() {
+            let line = line(i as u64);
+            if let Some(put) = line.strip_prefix("put ") {
+                last += 1;
+                let (key, value) = put.trim_end().split_once(' ').unwrap();
+                promised.insert(key.to_string(), value.to_string());
+            }
+            assert_eq!(answer, format!("ok {last}"));
+        }
+        // What was in work is there up to some line. The number of writes says up to which.
+        let there: u64 = shop.say("compact").1.trim()[3..].parse().unwrap();
+        assert!(there >= last, "{there} writes there, {last} promised");
+        let mut i = answered;
+        while last < there {
+            let line = line(i);
+            if let Some(put) = line.strip_prefix("put ") {
+                last += 1;
+                let (key, value) = put.trim_end().split_once(' ').unwrap();
+                promised.insert(key.to_string(), value.to_string());
+            }
+            i += 1;
+        }
+        let expected: String = promised
+            .iter()
+            .map(|(k, v)| format!("{k}\t{v}\n"))
+            .collect();
+        assert_eq!(shop.say("scan"), ok(&expected), "round {round}");
+    }
+    assert!(last > 0, "it was always killed too early to test anything");
+}
+
+#[test]
+fn damage_ends_with_3_and_changes_nothing() {
+    let shop = shop();
+    shop.load(b"put a 1\nput b 2\nput c 3\n");
+    let mut bytes = fs::read(shop.data()).unwrap();
+    let at = bytes.len() - 60;
+    bytes[at] ^= 4;
+    fs::write(shop.data(), &bytes).unwrap();
+    for say in [
+        "get a", "get x", "scan", "put a 1", "del a", "compact", "load",
+    ] {
+        assert_eq!(shop.say(say), (3, "".into()), "{say}");
+        assert_eq!(fs::read(shop.data()).unwrap(), bytes);
+    }
+    fs::remove_file(shop.data()).unwrap();
+    for say in ["get a", "scan", "put a 1", "load"] {
+        assert_eq!(shop.say(say), (3, "".into()), "{say}");
+    }
+}
+
+#[test]
+fn a_file_where_the_folder_should_be() {
+    let shop = shop();
+    fs::write(&shop.dir, "mine").unwrap();
+    for say in ["get a", "scan", "put a 1", "load"] {
+        assert_eq!(shop.say(say), (3, "".into()), "{say}");
+    }
+    assert_eq!(fs::read_to_string(&shop.dir).unwrap(), "mine");
+}
+
+#[test]
+fn compact_makes_the_file_small() {
+    let shop = shop();
+    let lines: String = (0..20_000)
+        .map(|i| format!("put k{} {i}\n", i % 10))
+        .collect();
+    assert_eq!(shop.load(lines.as_bytes()).0, 0);
+    let before = fs::metadata(shop.data()).unwrap().len();
+    let list = shop.say("scan");
+    assert_eq!(shop.say("compact"), ok("ok 20000\n"));
+    let after = fs::metadata(shop.data()).unwrap().len();
+    assert!(before > 400_000 && after < 14_000, "{before} to {after}");
+    assert_eq!(shop.say("scan"), list);
+    assert_eq!(fs::read_dir(&shop.dir).unwrap().count(), 2);
+}
+
+/// A limit on the size of files acts like a full disk.
+fn with_little_room(dir: &Path, command: &str) -> Output {
+    Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "trap '' XFSZ; ulimit -f 40; exec {PROGRAM} \"$0\" {command}"
+        ))
+        .arg(dir)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_full_disk() {
+    let shop = shop();
+    let value = "v".repeat(3000);
+    let mut stored = 0;
+    loop {
+        let out = with_little_room(&shop.dir, &format!("put key{stored:03} {value}"));
+        let (code, text) = answer(out);
+        if code == 3 {
+            assert!(text.is_empty());
+            break;
+        }
+        stored += 1;
+        assert_eq!(text, format!("ok {stored}\n").as_bytes());
+        assert!(stored < 20);
+    }
+    assert!(stored > 5);
+    assert_eq!(shop.say("scan").1.lines().count(), stored);
+    // Small changes still fit.
+    assert_eq!(answer(with_little_room(&shop.dir, "del key000")).0, 0);
+    assert_eq!(shop.say("get key000").0, 1);
+    assert_eq!(
+        shop.say(&format!("get key{:03}", stored - 1)),
+        ok(&format!("{value}\n"))
+    );
+}
+
+#[test]
+fn an_answer_that_cannot_be_printed_is_no_success() {
+    let shop = shop();
+    shop.say("put a 1");
+    for say in ["get a", "scan", "put b 2"] {
+        let full = fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let args: Vec<&[u8]> = say.split(' ').map(str::as_bytes).collect();
+        let output = shop.command(&args).stdout(full).output().unwrap();
+        assert_eq!(answer(output).0, 3, "{say}");
+    }
+}
+
+#[test]
+fn a_hundred_thousand_keys() {
+    let shop = shop();
+    let lines: String = (0..100_000u32)
+        .map(|i| format!("put key{:06} value {i}\n", i.wrapping_mul(7919) % 100_000))
+        .collect();
+    let (code, out) = shop.load(lines.as_bytes());
+    assert_eq!((code, out), (0, oks(1..=100_000).into()));
+    assert_eq!(shop.say("get key007919"), ok("value 1\n"));
+    let list = shop.say("scan").1;
+    let keys: Vec<&str> = list
+        .lines()
+        .map(|l| l.split('\t').next().unwrap())
+        .collect();
+    assert_eq!(keys.len(), 100_000);
+    assert!(keys.windows(2).all(|w| w[0] < w[1]));
+}
