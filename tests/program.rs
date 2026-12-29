@@ -493,8 +493,11 @@ fn compact_keeps_the_rights_of_the_file() {
 /// The simulated disk can't say whether the real program syncs. `strace` can, where it is installed.
 #[test]
 fn every_sync_comes_before_the_ok() {
-    if Command::new("strace").arg("-V").output().is_err() {
-        eprintln!("strace is not installed, so the order of syncs was NOT tested");
+    let probe = Command::new("strace")
+        .args(["-o", "/dev/null", "true"])
+        .output();
+    if !probe.is_ok_and(|p| p.status.success()) {
+        eprintln!("strace doesn't work here, so the order of syncs was NOT tested");
         return;
     }
     let shop = shop();
