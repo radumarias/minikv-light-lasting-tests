@@ -1,0 +1,422 @@
+//! The bytes of the data file.
+//!
+//! ```text
+//! 0      the name of the format, then zeros
+//! 4096   slot 0: a State, then zeros
+//! 8192   slot 1: a State, then zeros
+//! 12288  the log: groups of changes, each closed by an End
+//! ```
+//!
+//! A [`State`] says how far the log goes and what its checksum is there. Group number `c` is written
+//! in two steps, each of them synced: first the group behind the end of the log, then its State into
+//! slot `c % 2`. Only then does anybody hear `ok`. So the other slot always holds the group before,
+//! and since the log says what each State was, every byte of both slots is known:
+//!
+//! * A group that no slot speaks of was cut off, and nobody heard `ok` for it.
+//! * Everything up to the newest State was promised. If one byte of it is wrong, that is damage.
+//!
+//! The checksum runs on from the start of the log, through all changes, and is written behind each of
+//! them. So a change that is missing, moved or from another file is noticed too.
+//!
+//! The first group of a file is what the file was made with: nothing, or what `compact` kept.
+
+use crate::crc;
+use crate::error::{Doing, Error, Result};
+use crate::folder::DataFile;
+
+pub const MAX_KEY: usize = 1024;
+pub const MAX_VALUE: usize = 1_000_000;
+
+pub const NAME: &[u8; 16] = b"minikv store 1\n\0";
+pub const PAGE: u64 = 4096;
+pub const LOG_START: u64 = 3 * PAGE;
+pub const STATE_LEN: usize = 40;
+
+const PUT: u8 = 1;
+const DEL: u8 = 2;
+const END: u8 = 3;
+const CHECK_LEN: usize = 8;
+const END_LEN: usize = 1 + 8 + 8 + CHECK_LEN;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct State {
+    /// How many groups the log has.
+    pub groups: u64,
+    /// The number of the last write.
+    pub writes: u64,
+    /// Where the log ends in the file.
+    pub end: u64,
+    /// The checksum of the whole log up to there.
+    pub check: u64,
+}
+
+impl State {
+    /// Before the first group.
+    pub const EMPTY: State = State {
+        groups: 0,
+        writes: 0,
+        end: LOG_START,
+        check: crc::START,
+    };
+
+    pub fn to_bytes(self) -> [u8; STATE_LEN] {
+        let mut bytes = [0; STATE_LEN];
+        for (i, field) in [self.groups, self.writes, self.end, self.check]
+            .into_iter()
+            .enumerate()
+        {
+            bytes[i * 8..][..8].copy_from_slice(&field.to_le_bytes());
+        }
+        let check = crc::update(crc::START, &bytes[..32]);
+        bytes[32..].copy_from_slice(&check.to_le_bytes());
+        bytes
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<State> {
+        let state = State {
+            groups: u64_at(bytes, 0),
+            writes: u64_at(bytes, 8),
+            end: u64_at(bytes, 16),
+            check: u64_at(bytes, 24),
+        };
+        (state.to_bytes() == bytes).then_some(state)
+    }
+
+    pub fn slot_at(self) -> u64 {
+        slot_at(self.groups % 2)
+    }
+}
+
+fn slot_at(slot: u64) -> u64 {
+    PAGE * (1 + slot)
+}
+
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+}
+
+/// Everything in front of the log, for a file with one group.
+pub fn head(first: State) -> Vec<u8> {
+    let mut head = vec![0; LOG_START as usize];
+    head[..NAME.len()].copy_from_slice(NAME);
+    for state in [State::EMPTY, first] {
+        head[state.slot_at() as usize..][..STATE_LEN].copy_from_slice(&state.to_bytes());
+    }
+    head
+}
+
+/// Turns changes into the bytes of a group.
+pub struct GroupWriter {
+    pub bytes: Vec<u8>,
+    check: u64,
+}
+
+impl GroupWriter {
+    pub fn new(before: State) -> GroupWriter {
+        GroupWriter {
+            bytes: Vec::new(),
+            check: before.check,
+        }
+    }
+
+    /// `None` takes the key away.
+    pub fn change(&mut self, key: &[u8], value: Option<&[u8]>) {
+        assert!((1..=MAX_KEY).contains(&key.len()));
+        let from = self.bytes.len();
+        self.bytes.push(if value.is_some() { PUT } else { DEL });
+        self.bytes
+            .extend_from_slice(&(key.len() as u16).to_le_bytes());
+        if let Some(value) = value {
+            assert!(value.len() <= MAX_VALUE);
+            self.bytes
+                .extend_from_slice(&(value.len() as u32).to_le_bytes());
+        }
+        self.bytes.extend_from_slice(key);
+        self.bytes.extend_from_slice(value.unwrap_or_default());
+        self.close(from);
+    }
+
+    pub fn end(&mut self, groups: u64, writes: u64) {
+        let from = self.bytes.len();
+        self.bytes.push(END);
+        self.bytes.extend_from_slice(&groups.to_le_bytes());
+        self.bytes.extend_from_slice(&writes.to_le_bytes());
+        self.close(from);
+    }
+
+    fn close(&mut self, from: usize) {
+        self.check = crc::update(self.check, &self.bytes[from..]);
+        self.bytes.extend_from_slice(&self.check.to_le_bytes());
+    }
+
+    pub fn check(&self) -> u64 {
+        self.check
+    }
+}
+
+/// One change as it stands in the log.
+#[derive(Clone, Copy, Debug)]
+pub struct Change<'a> {
+    pub key: &'a [u8],
+    pub value: Option<&'a [u8]>,
+    pub place: Place,
+}
+
+/// Where a change is, and all it takes to check it once more by itself.
+#[derive(Clone, Copy, Debug)]
+pub struct Place {
+    at: u64,
+    len: u32,
+    check_before: u64,
+}
+
+enum Entry<'a> {
+    Change(Change<'a>),
+    End { groups: u64, writes: u64 },
+}
+
+/// How long is the entry that starts like this? `None` if none starts like this.
+fn entry_len(start: &[u8]) -> Option<usize> {
+    let key_len = || Some(u16::from_le_bytes(start.get(1..3)?.try_into().ok()?) as usize);
+    let len = match *start.first()? {
+        PUT => {
+            let value_len = u32::from_le_bytes(start.get(3..7)?.try_into().ok()?) as usize;
+            if value_len > MAX_VALUE {
+                return None;
+            }
+            1 + 2 + 4 + key_len()? + value_len + CHECK_LEN
+        }
+        DEL => 1 + 2 + key_len()? + CHECK_LEN,
+        END => return Some(END_LEN),
+        _ => return None,
+    };
+    (1..=MAX_KEY).contains(&key_len()?).then_some(len)
+}
+
+/// Checks the bytes of one whole entry, and takes it apart.
+fn entry(bytes: &[u8], at: u64, check_before: u64) -> Option<(Entry<'_>, u64)> {
+    let (body, stored) = bytes.split_at_checked(bytes.len().checked_sub(CHECK_LEN)?)?;
+    let check = crc::update(check_before, body);
+    if check.to_le_bytes() != stored || entry_len(body)? != bytes.len() {
+        return None;
+    }
+    if body[0] == END {
+        let (groups, writes) = (u64_at(body, 1), u64_at(body, 9));
+        return Some((Entry::End { groups, writes }, check));
+    }
+    let key_len = u16::from_le_bytes([body[1], body[2]]) as usize;
+    let key_at = if body[0] == PUT { 7 } else { 3 };
+    let (key, value) = body[key_at..].split_at(key_len);
+    let change = Change {
+        key,
+        value: (body[0] == PUT).then_some(value),
+        place: Place {
+            at,
+            len: bytes.len() as u32,
+            check_before,
+        },
+    };
+    Some((Entry::Change(change), check))
+}
+
+/// Reads the value of a `put` again, and checks it again.
+pub fn value_at<F: DataFile>(file: &F, key: &[u8], place: Place) -> Result<Vec<u8>> {
+    let mut bytes = vec![0; place.len as usize];
+    let got = file
+        .read_at(&mut bytes, place.at)
+        .doing("reading the store")?;
+    if got == bytes.len() {
+        if let Some((Entry::Change(change), _)) = entry(&bytes, place.at, place.check_before) {
+            if let (true, Some(value)) = (change.key == key, change.value) {
+                return Ok(value.to_vec());
+            }
+        }
+    }
+    Err(damaged_at(place.at))
+}
+
+fn damaged_at(at: u64) -> Error {
+    Error::Damaged(format!("wrong bytes at or behind byte {at} of the file"))
+}
+
+/// Reads the log in big steps.
+struct LogReader<'f, F> {
+    file: &'f F,
+    /// Nothing behind this counts.
+    end: u64,
+    /// Where `buf[from]` is in the file.
+    at: u64,
+    buf: Vec<u8>,
+    from: usize,
+    to: usize,
+}
+
+impl<'f, F: DataFile> LogReader<'f, F> {
+    fn new(file: &'f F, at: u64, end: u64) -> Self {
+        LogReader {
+            file,
+            end,
+            at,
+            buf: vec![0; 256 * 1024],
+            from: 0,
+            to: 0,
+        }
+    }
+
+    /// The next bytes: `want` of them, or as many as there are.
+    fn peek(&mut self, want: usize) -> Result<&[u8]> {
+        if self.to - self.from < want {
+            self.buf.copy_within(self.from..self.to, 0);
+            self.to -= self.from;
+            self.from = 0;
+            if self.buf.len() < want {
+                self.buf.resize(want, 0);
+            }
+            let next = self.at + self.to as u64;
+            let room = (self.buf.len() - self.to) as u64;
+            let step = room.min(self.end.saturating_sub(next)) as usize;
+            self.to += self
+                .file
+                .read_at(&mut self.buf[self.to..][..step], next)
+                .doing("reading the store")?;
+        }
+        Ok(&self.buf[self.from..self.to.min(self.from + want)])
+    }
+
+    /// Reads one group and hands its changes to `visit`. `None` if no whole, right group is there.
+    fn group(&mut self, before: State, visit: &mut dyn FnMut(Change<'_>)) -> Result<Option<State>> {
+        let mut check = before.check;
+        let mut changes = 0;
+        loop {
+            let Some(len) = entry_len(self.peek(7)?) else {
+                return Ok(None);
+            };
+            let at = self.at;
+            let bytes = self.peek(len)?;
+            if bytes.len() < len {
+                return Ok(None);
+            }
+            let Some((entry, check_after)) = entry(bytes, at, check) else {
+                return Ok(None);
+            };
+            check = check_after;
+            let end = match entry {
+                Entry::Change(change) => {
+                    changes += 1;
+                    visit(change);
+                    None
+                }
+                Entry::End { groups, writes } => Some((groups, writes)),
+            };
+            self.from += len;
+            self.at += len as u64;
+            if let Some((groups, writes)) = end {
+                // The first group is what compact kept: fewer changes than there were writes.
+                let fits = groups == before.groups + 1
+                    && match before.groups {
+                        0 => writes >= changes,
+                        _ => Some(writes) == before.writes.checked_add(changes),
+                    };
+                return Ok(fits.then_some(State {
+                    groups,
+                    writes,
+                    end: self.at,
+                    check,
+                }));
+            }
+        }
+    }
+}
+
+/// What a store that checks out looks like.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Checked {
+    pub state: State,
+    /// The state one group earlier, which the other slot holds.
+    pub before: State,
+    /// The last group is whole, but was stopped before its slot was written (or while it was).
+    /// Before anything else is written, that has to be finished.
+    pub unfinished: bool,
+}
+
+/// Reads and checks the whole file, and hands every change to `visit`, oldest first.
+pub fn check<F: DataFile>(file: &F, visit: &mut dyn FnMut(Change<'_>)) -> Result<Checked> {
+    let mut head = vec![0; LOG_START as usize];
+    let got = file.read_at(&mut head, 0).doing("reading the store")?;
+    if head[..NAME.len()] != NAME[..] {
+        return Err(Error::Damaged("the file doesn't start like a store".into()));
+    }
+    let slot = |i: u64| &head[slot_at(i) as usize..][..STATE_LEN];
+    let used = [0..NAME.len(), slot_range(0), slot_range(1)];
+    let blank = |i: usize| head[i] == 0 || used.iter().any(|r| r.contains(&i));
+    if got < head.len() || !(0..head.len()).all(blank) {
+        return Err(Error::Damaged(
+            "the first bytes of the file are wrong".into(),
+        ));
+    }
+
+    let newest = [0, 1]
+        .into_iter()
+        .filter_map(|i| State::from_bytes(slot(i)).filter(|s| s.groups % 2 == i))
+        .max_by_key(|s| s.groups)
+        .filter(|s| s.groups > 0)
+        .ok_or_else(|| Error::Damaged("the file no longer says how far it goes".into()))?;
+
+    let size = file.size().doing("reading the store")?;
+    if size < newest.end {
+        return Err(Error::Damaged(format!(
+            "the file has {size} bytes, but {} were stored",
+            newest.end
+        )));
+    }
+
+    let mut log = LogReader::new(file, LOG_START, newest.end);
+    let (mut before, mut state) = (State::EMPTY, State::EMPTY);
+    while state.end < newest.end {
+        before = state;
+        state = log
+            .group(before, visit)?
+            .ok_or_else(|| damaged_at(before.end))?;
+    }
+    if state != newest {
+        return Err(Error::Damaged("the file says two different things".into()));
+    }
+
+    // Is there one more group, whole, that was stopped before its slot was written?
+    let other = slot((newest.groups + 1) % 2);
+    let mut tail = LogReader::new(file, newest.end, size);
+    if let Some(next) = tail.group(state, &mut |_| {})? {
+        if next.end == size && cut_off(other, &next.to_bytes(), &before.to_bytes()) {
+            LogReader::new(file, newest.end, size)
+                .group(state, visit)?
+                .filter(|again| *again == next)
+                .ok_or_else(|| damaged_at(newest.end))?;
+            return Ok(Checked {
+                state: next,
+                before: state,
+                unfinished: true,
+            });
+        }
+    }
+    if other != before.to_bytes() {
+        return Err(Error::Damaged(
+            "one of the two notes of how far it goes is wrong".into(),
+        ));
+    }
+    Ok(Checked {
+        state,
+        before,
+        unfinished: false,
+    })
+}
+
+fn slot_range(slot: u64) -> std::ops::Range<usize> {
+    let at = slot_at(slot) as usize;
+    at..at + STATE_LEN
+}
+
+/// Is `bytes` what stands there when `new` was being written over `old` and that was stopped?
+fn cut_off(bytes: &[u8], new: &[u8], old: &[u8]) -> bool {
+    let done = bytes.iter().zip(new).take_while(|(a, b)| a == b).count();
+    bytes[done..] == old[done..]
+}

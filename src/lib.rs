@@ -1,0 +1,13 @@
+//! A small program that keeps keys and values on disk. `INTERFACE.md` says how it is used.
+//!
+//! * [`format`]: the bytes of the data file, and how they are checked
+//! * [`store`]: what is written when, so that an `ok` holds
+//! * [`folder`]: the few things the store needs from the disk (the tests put a simulated one there)
+//! * [`cli`]: the commands
+
+pub mod cli;
+pub mod crc;
+pub mod error;
+pub mod folder;
+pub mod format;
+pub mod store;

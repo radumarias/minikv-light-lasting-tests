@@ -1,0 +1,192 @@
+//! What the store needs from the disk, and the real thing.
+
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+/// The folder of a store. Names are plain file names in it.
+pub trait Folder {
+    type File: DataFile;
+
+    /// Waits until nobody else works on the store. Readers can share it.
+    fn lock(&self, alone: bool) -> io::Result<()>;
+    fn unlock(&self) -> io::Result<()>;
+    /// `None` if there is no such file.
+    fn open(&self, name: &str, write: bool) -> io::Result<Option<Self::File>>;
+    fn exists(&self, name: &str) -> io::Result<bool>;
+    /// A new empty file, in place of an older one.
+    fn create(&self, name: &str) -> io::Result<Self::File>;
+    fn rename(&self, from: &str, to: &str) -> io::Result<()>;
+    fn remove(&self, name: &str) -> io::Result<()>;
+    /// Is `file` still the one with this name?
+    fn is_current(&self, name: &str, file: &Self::File) -> io::Result<bool>;
+    /// The names in the folder are safe after this.
+    fn sync(&self) -> io::Result<()>;
+    /// The folder itself, and those above it, are safe after this.
+    fn sync_parents(&self) -> io::Result<()>;
+}
+
+pub trait DataFile {
+    fn size(&self) -> io::Result<u64>;
+    /// Fills `buf` as far as the file goes, and says how far that was.
+    fn read_at(&self, buf: &mut [u8], at: u64) -> io::Result<usize>;
+    fn write_at(&self, bytes: &[u8], at: u64) -> io::Result<()>;
+    fn set_size(&self, size: u64) -> io::Result<()>;
+    /// What was written is safe after this.
+    fn sync(&self) -> io::Result<()>;
+}
+
+pub struct RealFolder {
+    path: PathBuf,
+    /// The folder itself, opened. The lock is on it, so readers need no right to write.
+    handle: File,
+}
+
+impl RealFolder {
+    /// `None` if the folder isn't there.
+    pub fn open(path: &OsStr) -> io::Result<Option<RealFolder>> {
+        match File::open(path) {
+            Ok(handle) if handle.metadata()?.is_dir() => Ok(Some(RealFolder {
+                path: path.into(),
+                handle,
+            })),
+            Ok(_) => Err(ErrorKind::NotADirectory.into()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn open_or_make(path: &OsStr) -> io::Result<RealFolder> {
+        fs::create_dir_all(path)?;
+        RealFolder::open(path)?.ok_or_else(|| ErrorKind::NotFound.into())
+    }
+}
+
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+impl Folder for RealFolder {
+    type File = File;
+
+    fn lock(&self, alone: bool) -> io::Result<()> {
+        if alone {
+            self.handle.lock()?;
+        } else {
+            self.handle.lock_shared()?;
+        }
+        // Our lock is worth nothing if somebody put another folder in this place meanwhile.
+        if !same_file(&fs::metadata(&self.path)?, &self.handle.metadata()?) {
+            return Err(io::Error::other("the folder was replaced by another one"));
+        }
+        Ok(())
+    }
+
+    fn unlock(&self) -> io::Result<()> {
+        self.handle.unlock()
+    }
+
+    fn open(&self, name: &str, write: bool) -> io::Result<Option<File>> {
+        match OpenOptions::new()
+            .read(true)
+            .write(write)
+            .open(self.path.join(name))
+        {
+            Ok(file) => Ok(Some(file)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        self.path.join(name).try_exists()
+    }
+
+    fn create(&self, name: &str) -> io::Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(self.path.join(name))
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        fs::rename(self.path.join(from), self.path.join(to))
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        fs::remove_file(self.path.join(name))
+    }
+
+    fn is_current(&self, name: &str, file: &File) -> io::Result<bool> {
+        match fs::metadata(self.path.join(name)) {
+            Ok(there) => Ok(same_file(&there, &file.metadata()?)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.handle.sync_all()
+    }
+
+    fn sync_parents(&self) -> io::Result<()> {
+        let full = self.path.canonicalize()?;
+        for above in full.ancestors().skip(1) {
+            sync_if_possible(above)?;
+        }
+        Ok(())
+    }
+}
+
+/// We may not open every folder above ours, and not every one can be synced. We made none of those.
+fn sync_if_possible(folder: &Path) -> io::Result<()> {
+    match File::open(folder).and_then(|f| f.sync_all()) {
+        Err(e)
+            if !matches!(
+                e.kind(),
+                ErrorKind::PermissionDenied
+                    | ErrorKind::InvalidInput
+                    | ErrorKind::ReadOnlyFilesystem
+                    | ErrorKind::Unsupported
+            ) =>
+        {
+            Err(e)
+        }
+        _ => Ok(()),
+    }
+}
+
+impl DataFile for File {
+    fn size(&self) -> io::Result<u64> {
+        Ok(self.metadata()?.len())
+    }
+
+    fn read_at(&self, buf: &mut [u8], at: u64) -> io::Result<usize> {
+        let mut done = 0;
+        while done < buf.len() {
+            match FileExt::read_at(self, &mut buf[done..], at + done as u64) {
+                Ok(0) => break,
+                Ok(n) => done += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(done)
+    }
+
+    fn write_at(&self, bytes: &[u8], at: u64) -> io::Result<()> {
+        self.write_all_at(bytes, at)
+    }
+
+    fn set_size(&self, size: u64) -> io::Result<()> {
+        self.set_len(size)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.sync_data()
+    }
+}

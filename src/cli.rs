@@ -1,0 +1,306 @@
+//! The commands.
+
+use std::ffi::{OsStr, OsString};
+use std::io::{self, BufWriter, ErrorKind, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+
+use crate::error::{Doing, Error, Result};
+use crate::folder::{Folder, RealFolder};
+use crate::format::{MAX_KEY, MAX_VALUE};
+use crate::store::{self, Batch, Writer};
+
+pub const PRINTING: &str = "printing the answer";
+
+const USAGE: &str = "minikv <dir> put K V | del K | get K | scan | compact | load
+K has 1 to 1024 bytes, V has 0 to 1000000 bytes.
+load reads lines from stdin: put K V, del K or compact.";
+
+/// The longest right line for `load`.
+const MAX_LINE: usize = "put ".len() + MAX_KEY + " ".len() + MAX_VALUE;
+/// `load` writes this much together at most.
+const BATCH_BYTES: usize = 8 << 20;
+const BATCH_LINES: usize = 100_000;
+
+/// Runs the command of this process and gives its exit code.
+pub fn main() -> u8 {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    match run(&args) {
+        Ok(code) => code,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "minikv: {e}");
+            e.exit_code()
+        }
+    }
+}
+
+fn run(args: &[OsString]) -> Result<u8> {
+    let args: Vec<&[u8]> = args.iter().map(|a| a.as_bytes()).collect();
+    let [dir, command @ ..] = &args[..] else {
+        return Err(Error::Usage(USAGE.into()));
+    };
+    if dir.is_empty() {
+        return Err(Error::Usage(USAGE.into()));
+    }
+    let dir = OsStr::from_bytes(dir);
+    let mut out = io::stdout().lock();
+    match *command {
+        [b"put", key, value] => {
+            sizes_fit(key, value)?;
+            let mut batch = Batch::default();
+            batch.put(key, value);
+            change(dir, &mut out, |writer| writer.write(&batch))
+        }
+        [b"del", key] => {
+            sizes_fit(key, b"")?;
+            let mut batch = Batch::default();
+            batch.del(key);
+            change(dir, &mut out, |writer| writer.write(&batch))
+        }
+        [b"compact"] => change(dir, &mut out, |writer| writer.compact()),
+        [b"load"] => {
+            let folder = open_or_make(dir)?;
+            load(&folder, &mut io::stdin().lock(), &mut out)?;
+            Ok(0)
+        }
+        [b"get", key] => {
+            sizes_fit(key, b"")?;
+            let Some(folder) = open_to_read(dir)? else {
+                return Ok(1);
+            };
+            let Some(mut value) = store::get(&folder, key)? else {
+                return Ok(1);
+            };
+            value.push(b'\n');
+            print(&mut out, &value)?;
+            Ok(0)
+        }
+        [b"scan"] => {
+            if let Some(folder) = open_to_read(dir)? {
+                let mut out = BufWriter::with_capacity(1 << 16, out);
+                store::print_scan(&folder, &mut out)?;
+                out.flush().doing(PRINTING)?;
+            }
+            Ok(0)
+        }
+        _ => Err(Error::Usage(USAGE.into())),
+    }
+}
+
+fn sizes_fit(key: &[u8], value: &[u8]) -> Result<()> {
+    if key.is_empty() || key.len() > MAX_KEY {
+        return Err(Error::Usage(format!(
+            "a key has 1 to {MAX_KEY} bytes, this one has {}",
+            key.len()
+        )));
+    }
+    if value.len() > MAX_VALUE {
+        return Err(Error::Usage(format!(
+            "a value has at most {MAX_VALUE} bytes, this one has {}",
+            value.len()
+        )));
+    }
+    Ok(())
+}
+
+fn open_or_make(dir: &OsStr) -> Result<RealFolder> {
+    RealFolder::open_or_make(dir).doing("opening the folder of the store")
+}
+
+fn open_to_read(dir: &OsStr) -> Result<Option<RealFolder>> {
+    let folder = RealFolder::open(dir).doing("opening the folder of the store")?;
+    if let Some(folder) = &folder {
+        folder.lock(false).doing("waiting for the store")?;
+    }
+    Ok(folder)
+}
+
+fn change(
+    dir: &OsStr,
+    out: &mut dyn Write,
+    what: impl FnOnce(&mut Writer<RealFolder>) -> Result<()>,
+) -> Result<u8> {
+    let folder = open_or_make(dir)?;
+    folder.lock(true).doing("waiting for the store")?;
+    let mut writer = Writer::open(&folder)?;
+    what(&mut writer)?;
+    print(out, format!("ok {}\n", writer.writes()).as_bytes())?;
+    Ok(0)
+}
+
+fn print(out: &mut dyn Write, bytes: &[u8]) -> Result<()> {
+    out.write_all(bytes)
+        .and_then(|()| out.flush())
+        .doing(PRINTING)
+}
+
+/// A line for `load`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Line<'a> {
+    Put(&'a [u8], &'a [u8]),
+    Del(&'a [u8]),
+    Compact,
+}
+
+pub fn parse_line(line: &[u8]) -> Result<Line<'_>> {
+    let parsed = if line == b"compact" {
+        Line::Compact
+    } else if let Some(key) = line.strip_prefix(b"del ") {
+        if key.contains(&b' ') {
+            return Err(Error::Usage("there is a space in the key of a del".into()));
+        }
+        sizes_fit(key, b"")?;
+        Line::Del(key)
+    } else if let Some(rest) = line.strip_prefix(b"put ") {
+        let Some(space) = rest.iter().position(|&b| b == b' ') else {
+            return Err(Error::Usage("there is no value behind the key".into()));
+        };
+        let (key, value) = (&rest[..space], &rest[space + 1..]);
+        sizes_fit(key, value)?;
+        Line::Put(key, value)
+    } else {
+        return Err(Error::Usage(
+            "it is none of: put K V, del K, compact".into(),
+        ));
+    };
+    Ok(parsed)
+}
+
+/// Splits the input into lines, and says when it would have to wait for more.
+struct Lines<'r> {
+    input: &'r mut dyn Read,
+    buf: Vec<u8>,
+    from: usize,
+    to: usize,
+    /// No line break in front of this.
+    searched: usize,
+    ended: bool,
+}
+
+enum Next {
+    /// A line, in this part of the buffer.
+    Line(std::ops::Range<usize>),
+    /// None before more is read.
+    Wait,
+    End,
+}
+
+impl<'r> Lines<'r> {
+    fn new(input: &'r mut dyn Read) -> Self {
+        Lines {
+            input,
+            buf: vec![0; 1 << 16],
+            from: 0,
+            to: 0,
+            searched: 0,
+            ended: false,
+        }
+    }
+
+    fn next(&mut self) -> Next {
+        let new = &self.buf[self.searched..self.to];
+        if let Some(len) = new.iter().position(|&b| b == b'\n') {
+            let line = self.from..self.searched + len;
+            self.from = line.end + 1;
+            self.searched = self.from;
+            return Next::Line(line);
+        }
+        self.searched = self.to;
+        let rest = self.from..self.to;
+        // A line that is too long is wrong already. The rest of it isn't worth waiting for.
+        if rest.len() > MAX_LINE || (self.ended && !rest.is_empty()) {
+            self.from = self.to;
+            return Next::Line(rest);
+        }
+        if self.ended {
+            Next::End
+        } else {
+            Next::Wait
+        }
+    }
+
+    fn read_more(&mut self) -> Result<()> {
+        self.buf.copy_within(self.from..self.to, 0);
+        self.to -= self.from;
+        self.searched -= self.from;
+        self.from = 0;
+        if self.to == self.buf.len() {
+            self.buf.resize(self.buf.len() * 2, 0);
+        }
+        loop {
+            match self.input.read(&mut self.buf[self.to..]) {
+                Ok(n) => {
+                    self.to += n;
+                    self.ended = n == 0;
+                    return Ok(());
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e).doing("reading the lines for load"),
+            }
+        }
+    }
+}
+
+/// Carries out the lines of `input`. Lines that are there already are written together, because each
+/// time costs two waits for the disk; the `ok` of all of them comes before the next wait for input.
+/// While it waits for input, others can use the store.
+pub fn load<F: Folder>(folder: &F, input: &mut dyn Read, out: &mut dyn Write) -> Result<()> {
+    const WAITING: &str = "waiting for the store";
+    folder.lock(true).doing(WAITING)?;
+    let mut writer = Writer::open(folder)?;
+    folder.unlock().doing(WAITING)?;
+
+    let mut lines = Lines::new(input);
+    let mut batch = Batch::default();
+    let mut number = 0u64;
+    loop {
+        let next = lines.next();
+        let mut stop = None;
+        let mut compact = false;
+        match &next {
+            Next::Line(range) => {
+                number += 1;
+                match parse_line(&lines.buf[range.clone()]) {
+                    Ok(Line::Put(key, value)) => batch.put(key, value),
+                    Ok(Line::Del(key)) => batch.del(key),
+                    Ok(Line::Compact) => compact = true,
+                    Err(e) => stop = Some(e),
+                }
+                let full = batch.bytes() >= BATCH_BYTES || batch.len() >= BATCH_LINES;
+                if !(full || compact || stop.is_some()) {
+                    continue;
+                }
+            }
+            Next::Wait | Next::End => {}
+        }
+
+        if !batch.is_empty() || compact {
+            let mut answer = Vec::new();
+            folder.lock(true).doing(WAITING)?;
+            writer.refresh()?;
+            let first = writer.writes() + 1;
+            writer.write(&batch)?;
+            for n in first..=writer.writes() {
+                writeln!(answer, "ok {n}").doing(PRINTING)?;
+            }
+            batch = Batch::default();
+            if compact {
+                // The lines before this one are done, whatever becomes of it.
+                print(out, &answer)?;
+                writer.compact()?;
+                answer = format!("ok {}\n", writer.writes()).into_bytes();
+            }
+            folder.unlock().doing(WAITING)?;
+            print(out, &answer)?;
+        }
+        if let Some(e) = stop {
+            return Err(Error::Usage(format!(
+                "line {number} is wrong, so load stopped there: {e}"
+            )));
+        }
+        match next {
+            Next::Line(_) => {}
+            Next::Wait => lines.read_more()?,
+            Next::End => return Ok(()),
+        }
+    }
+}

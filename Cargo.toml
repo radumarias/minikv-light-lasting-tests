@@ -1,0 +1,18 @@
+[package]
+name = "minikv"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+
+[workspace]
+members = ["testkit"]
+exclude = ["fuzz"]
+
+[dev-dependencies]
+minikv-testkit = { path = "testkit" }
+proptest = "1"
+tempfile = "3"
+
+# The tests go through many stores: they need a little speed, but keep the overflow checks.
+[profile.dev]
+opt-level = 1
