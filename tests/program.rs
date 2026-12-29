@@ -273,6 +273,30 @@ fn load_answers_before_it_waits() {
     assert_eq!(shop.say("scan"), ok("a\t2\nb\t3\n"));
 }
 
+/// From the second review: only a `compact` comes, and somebody else wrote since the last line.
+#[test]
+fn a_waiting_load_compacts_what_others_wrote() {
+    let shop = shop();
+    let mut child = shop
+        .command(&[b"load"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut answers = BufReader::new(child.stdout.take().unwrap()).lines();
+    stdin.write_all(b"put a 1\n").unwrap();
+    assert_eq!(answers.next().unwrap().unwrap(), "ok 1");
+    // After a compact the load still has the old file open, and the put is only in the new one.
+    assert_eq!(shop.say("compact"), ok("ok 1\n"));
+    assert_eq!(shop.say("put b 2"), ok("ok 2\n"));
+    stdin.write_all(b"compact\n").unwrap();
+    assert_eq!(answers.next().unwrap().unwrap(), "ok 2");
+    assert_eq!(shop.say("get b"), ok("2\n"));
+    drop(stdin);
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+}
+
 #[test]
 fn many_at_once_lose_nothing() {
     let shop = shop();

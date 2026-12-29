@@ -115,8 +115,9 @@ impl Folder for RealFolder {
         let file = options.mode(0o600).open(path)?;
         let (old, new) = (like.metadata()?, file.metadata()?);
         if (old.uid(), old.gid()) != (new.uid(), new.gid()) {
-            // Only root may give files away. For anybody else the new file is their own.
-            let _ = fchown(&file, Some(old.uid()), Some(old.gid()));
+            // Only root may give files away. Others can at least leave it to the group they share.
+            let _ = fchown(&file, Some(old.uid()), Some(old.gid()))
+                .or_else(|_| fchown(&file, None, Some(old.gid())));
         }
         file.set_permissions(old.permissions())?;
         Ok(file)
