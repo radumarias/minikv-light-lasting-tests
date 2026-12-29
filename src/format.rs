@@ -382,11 +382,12 @@ pub fn check<F: DataFile>(file: &F, visit: &mut dyn FnMut(Change<'_>)) -> Result
         return Err(Error::Damaged("the file says two different things".into()));
     }
 
-    // Is there one more group, whole, that was stopped before its slot was written?
+    // Is there one more group, whole, that was stopped before its slot was written (or safe)? What
+    // comes behind it, if anything, is the start of a further one.
     let other = slot((newest.groups + 1) % 2);
     let mut tail = LogReader::new(file, newest.end, size);
     if let Some(next) = tail.group(state, &mut |_| {})? {
-        if next.end == size && cut_off(other, &next.to_bytes(), &before.to_bytes()) {
+        if cut_off(other, &next.to_bytes(), &before.to_bytes()) {
             LogReader::new(file, newest.end, size)
                 .group(state, visit)?
                 .filter(|again| *again == next)

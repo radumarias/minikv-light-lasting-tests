@@ -134,11 +134,7 @@ impl<'f, F: Folder> Writer<'f, F> {
     pub fn open(folder: &'f F) -> Result<Self> {
         let file = match open_data(folder, true)? {
             Some(file) => file,
-            None => {
-                let file = write_data(folder, 0, &mut |_| Ok(()))?;
-                folder.sync().doing("making the store")?;
-                file
-            }
+            None => write_data(folder, 0, &mut |_| Ok(()))?,
         };
         let checked = format::check(&file, &mut |_| {})?;
         if !folder.exists(NOTE).doing("opening the store")? {

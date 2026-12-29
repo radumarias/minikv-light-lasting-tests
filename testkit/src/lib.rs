@@ -58,7 +58,8 @@ struct Node {
 #[derive(Clone)]
 enum NameOp {
     Set(String, usize),
-    Rename(String, String),
+    /// The file itself moves, whatever else becomes safe.
+    Rename(String, String, usize),
     Remove(String),
 }
 
@@ -68,10 +69,11 @@ impl NameOp {
             NameOp::Set(name, node) => {
                 names.insert(name.clone(), *node);
             }
-            NameOp::Rename(from, to) => {
-                if let Some(node) = names.remove(from) {
-                    names.insert(to.clone(), node);
+            NameOp::Rename(from, to, node) => {
+                if names.get(from) == Some(node) {
+                    names.remove(from);
                 }
+                names.insert(to.clone(), *node);
             }
             NameOp::Remove(name) => {
                 names.remove(name);
@@ -188,7 +190,7 @@ impl Sim {
         self.0.borrow().steps
     }
 
-    /// The power fails: of what wasn't synced, any sectors may be there or not.
+    /// The power fails: of what wasn't synced, any sectors and any names may be there or not.
     pub fn power_cut(&self, dice: &mut Dice) {
         let mut w = self.0.borrow_mut();
         let keep_all = dice.below(4) == 0;
@@ -216,13 +218,10 @@ impl Sim {
             node.seen = node.safe.clone();
         }
         let waiting = std::mem::take(&mut w.waiting);
-        let done = if keep_all {
-            waiting.len()
-        } else {
-            dice.below(waiting.len() + 1)
-        };
-        for op in &waiting[..done] {
-            op.apply(&mut w.safe);
+        for op in waiting {
+            if keep_all || dice.below(2) == 0 {
+                op.apply(&mut w.safe);
+            }
         }
         w.seen = w.safe.clone();
         drop(w);
@@ -284,6 +283,13 @@ impl Folder for Sim {
 
     fn create(&self, name: &str) -> io::Result<SimFile> {
         let mut w = self.0.borrow_mut();
+        if let Some(&node) = w.seen.get(name) {
+            if let Step::Part(_) = w.step(false)? {
+                return Err(io::Error::other("trouble emptying a file"));
+            }
+            w.change(node, Op::Size(0));
+            return Ok(SimFile(self.clone(), node));
+        }
         w.nodes.push(Node::default());
         let node = w.nodes.len() - 1;
         w.change_name(NameOp::Set(name.into(), node))?;
@@ -291,9 +297,9 @@ impl Folder for Sim {
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        self.0
-            .borrow_mut()
-            .change_name(NameOp::Rename(from.into(), to.into()))
+        let mut w = self.0.borrow_mut();
+        let node = *w.seen.get(from).ok_or(io::ErrorKind::NotFound)?;
+        w.change_name(NameOp::Rename(from.into(), to.into(), node))
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {
@@ -461,7 +467,6 @@ pub fn run(sim: &Sim, acts: &[Act], seed: u64) -> Model {
     let mut model = Model::default();
     let mut writer: Option<Writer<'_, Sim>> = None;
     let mut power_next = false;
-    let mut sync_may_lie = false;
     for act in acts {
         let mut after = model.clone();
         let done: Result<()> = match act {
@@ -477,7 +482,6 @@ pub fn run(sim: &Sim, acts: &[Act], seed: u64) -> Model {
             } => {
                 sim.trouble(*after, *what, *part);
                 power_next = *power;
-                sync_may_lie |= *what == Trouble::Fail;
                 Ok(())
             }
             Act::Write(changes) => {
@@ -503,16 +507,15 @@ pub fn run(sim: &Sim, acts: &[Act], seed: u64) -> Model {
                     there == model || there == after,
                     "promised {model:?}, was doing {after:?}, there is {there:?}"
                 );
-                // What was shown once stays, also if the power fails now. Only after a failed sync
-                // nobody can know: then what wasn't promised may go once more.
+                model = there;
+                if dice.below(2) == 0 {
+                    // The next programs go on with what the stopped one left, and the power stays.
+                    continue;
+                }
+                // What was shown once stays, also if the power fails now.
                 sim.power_cut(&mut dice);
                 let now = Model::read(sim).expect("the store still works");
-                assert!(
-                    now == there || (sync_may_lie && now == model),
-                    "{there:?} was shown, then the power failed: {now:?}"
-                );
-                model = now;
-                sync_may_lie = false;
+                assert_eq!(now, model, "shown, but gone after the power failed");
             }
         }
     }

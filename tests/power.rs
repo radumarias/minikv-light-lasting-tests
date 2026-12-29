@@ -230,6 +230,35 @@ fn every_moment_to_stop() {
     }
 }
 
+/// Found by the random test. The last sync of a change fails, so nobody hears `ok`, but the change is
+/// seen. The next writer is stopped by a power cut while its own group is half written: the group
+/// before it is whole, though its slot isn't safe, and it must not vanish again.
+#[test]
+fn a_change_that_was_seen_stays_behind_a_failed_sync() {
+    let write = |value: &str| Act::Write(vec![("a".into(), Some(value.into()))]);
+    let trouble = |after, what, part, power| Act::Trouble {
+        after,
+        what,
+        part,
+        power,
+    };
+    for after in 0..7 {
+        for part in 0..60 {
+            for seed in 0..40 {
+                let acts = [
+                    write("1"),
+                    Act::Reopen,
+                    trouble(4, Trouble::Fail, 0, false),
+                    write("2"),
+                    trouble(after, Trouble::Stop, part, true),
+                    write("a longer value than before"),
+                ];
+                run(&Sim::default(), &acts, seed);
+            }
+        }
+    }
+}
+
 #[test]
 fn a_lost_file_is_noticed() {
     let (sim, _) = small_store();
