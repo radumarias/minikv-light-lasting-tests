@@ -228,6 +228,13 @@ impl Sim {
         self.restart();
     }
 
+    /// Would anything that was stored be missing if the power failed now?
+    pub fn anything_waits(&self) -> bool {
+        let w = self.0.borrow();
+        let node = w.seen.get(store::DATA);
+        node != w.safe.get(store::DATA) || node.is_some_and(|&n| !w.nodes[n].waiting.is_empty())
+    }
+
     pub fn read(&self, name: &str) -> Option<Vec<u8>> {
         let w = self.0.borrow();
         w.seen.get(name).map(|&n| w.nodes[n].seen.clone())
@@ -281,7 +288,7 @@ impl Folder for Sim {
         Ok(self.0.borrow().seen.contains_key(name))
     }
 
-    fn create(&self, name: &str) -> io::Result<SimFile> {
+    fn create(&self, name: &str, _like: Option<&SimFile>) -> io::Result<SimFile> {
         let mut w = self.0.borrow_mut();
         if let Some(&node) = w.seen.get(name) {
             if let Step::Part(_) = w.step(false)? {
@@ -407,10 +414,12 @@ impl Model {
     /// Everything the store in this folder answers. Fails if two ways to ask disagree.
     pub fn read(folder: &Sim) -> Result<Model> {
         let mut listed = Vec::new();
-        store::scan(folder, &mut |key, value| {
-            listed.push((key.to_vec(), value.to_vec()));
-            Ok(())
-        })?;
+        if let Some(list) = store::list(folder)? {
+            list.each(&mut |key, value| {
+                listed.push((key.to_vec(), value.to_vec()));
+                Ok(())
+            })?;
+        }
         assert!(listed.windows(2).all(|w| w[0].0 < w[1].0), "wrong order");
         for (key, value) in &listed {
             assert_eq!(store::get(folder, key)?.as_ref(), Some(value));
@@ -434,6 +443,8 @@ pub enum Act {
     Compact,
     /// The writer goes and a new one comes.
     Reopen,
+    /// From now on another program writes. This one stays open and waits, as `load` does.
+    Swap,
     /// Something happens after so many steps on the disk. Then the power fails, or not.
     Trouble {
         after: usize,
@@ -466,12 +477,17 @@ pub fn run(sim: &Sim, acts: &[Act], seed: u64) -> Model {
     let mut dice = Dice::new(seed);
     let mut model = Model::default();
     let mut writer: Option<Writer<'_, Sim>> = None;
+    let mut waiting: Option<Writer<'_, Sim>> = None;
     let mut power_next = false;
     for act in acts {
         let mut after = model.clone();
         let done: Result<()> = match act {
             Act::Reopen => {
                 writer = None;
+                Ok(())
+            }
+            Act::Swap => {
+                std::mem::swap(&mut writer, &mut waiting);
                 Ok(())
             }
             Act::Trouble {
@@ -493,7 +509,10 @@ pub fn run(sim: &Sim, acts: &[Act], seed: u64) -> Model {
         match done {
             Ok(()) => {
                 if let Some(writer) = &writer {
-                    assert_eq!(writer.writes(), after.writes);
+                    if matches!(act, Act::Write(_) | Act::Compact) {
+                        assert_eq!(writer.writes(), after.writes);
+                        assert!(!sim.anything_waits(), "it says ok, but not all is safe");
+                    }
                 }
                 model = after;
             }
@@ -501,6 +520,9 @@ pub fn run(sim: &Sim, acts: &[Act], seed: u64) -> Model {
             Err(_) => {
                 // Either the change is there whole, or not at all.
                 writer = None;
+                if power_next {
+                    waiting = None;
+                }
                 restart(sim, power_next, &mut dice);
                 let there = Model::read(sim).expect("the store works after a stop");
                 assert!(
@@ -513,13 +535,14 @@ pub fn run(sim: &Sim, acts: &[Act], seed: u64) -> Model {
                     continue;
                 }
                 // What was shown once stays, also if the power fails now.
+                waiting = None;
                 sim.power_cut(&mut dice);
                 let now = Model::read(sim).expect("the store still works");
                 assert_eq!(now, model, "shown, but gone after the power failed");
             }
         }
     }
-    drop(writer);
+    drop((writer, waiting));
     sim.power_cut(&mut dice);
     assert_eq!(Model::read(sim).expect("the store works at the end"), model);
     model
@@ -540,5 +563,7 @@ fn opened<'s, 'w>(
     if writer.is_none() {
         *writer = Some(Writer::open(sim)?);
     }
-    Ok(writer.as_mut().unwrap())
+    let writer = writer.as_mut().unwrap();
+    writer.refresh()?;
+    Ok(writer)
 }

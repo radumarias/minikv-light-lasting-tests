@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{fchown, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// The folder of a store. Names are plain file names in it.
@@ -16,8 +16,8 @@ pub trait Folder {
     /// `None` if there is no such file.
     fn open(&self, name: &str, write: bool) -> io::Result<Option<Self::File>>;
     fn exists(&self, name: &str) -> io::Result<bool>;
-    /// A new empty file, in place of an older one.
-    fn create(&self, name: &str) -> io::Result<Self::File>;
+    /// A new empty file, in place of an older one. It gets the owner and the rights of `like`.
+    fn create(&self, name: &str, like: Option<&Self::File>) -> io::Result<Self::File>;
     fn rename(&self, from: &str, to: &str) -> io::Result<()>;
     fn remove(&self, name: &str) -> io::Result<()>;
     /// Is `file` still the one with this name?
@@ -104,13 +104,22 @@ impl Folder for RealFolder {
         self.path.join(name).try_exists()
     }
 
-    fn create(&self, name: &str) -> io::Result<File> {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(self.path.join(name))
+    fn create(&self, name: &str, like: Option<&File>) -> io::Result<File> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(true);
+        let path = self.path.join(name);
+        let Some(like) = like else {
+            return options.open(path);
+        };
+        // Nobody else may look in before the rights are set.
+        let file = options.mode(0o600).open(path)?;
+        let (old, new) = (like.metadata()?, file.metadata()?);
+        if (old.uid(), old.gid()) != (new.uid(), new.gid()) {
+            // Only root may give files away. For anybody else the new file is their own.
+            let _ = fchown(&file, Some(old.uid()), Some(old.gid()));
+        }
+        file.set_permissions(old.permissions())?;
+        Ok(file)
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {

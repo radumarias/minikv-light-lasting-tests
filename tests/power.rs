@@ -3,7 +3,7 @@
 use minikv::error::Error;
 use minikv::format::{State, PAGE, STATE_LEN};
 use minikv::store::{self, Writer, DATA, NEW_DATA, NOTE};
-use minikv_testkit::{batch_of, run, Act, Model, Sim, Trouble};
+use minikv_testkit::{batch_of, run, Act, Dice, Model, Sim, Trouble};
 use proptest::prelude::*;
 
 type Changes = Vec<(Vec<u8>, Option<Vec<u8>>)>;
@@ -42,6 +42,7 @@ fn act() -> impl Strategy<Value = Act> {
         6 => changes().prop_map(Act::Write),
         2 => Just(Act::Compact),
         1 => Just(Act::Reopen),
+        2 => Just(Act::Swap),
         4 => (0..14usize, what, any::<usize>(), any::<bool>())
             .prop_map(|(after, what, part, power)| Act::Trouble { after, what, part, power }),
     ]
@@ -54,7 +55,7 @@ fn everything_says_damaged(sim: &Sim) -> bool {
     let answers = [
         store::get(sim, b"a").map(|_| ()),
         store::get(sim, b"no such key").map(|_| ()),
-        store::scan(sim, &mut |_, _| Ok(())),
+        store::list(sim).map(|_| ()),
         Writer::open(sim).and_then(|mut w| w.write(&batch)),
         Writer::open(sim).and_then(|mut w| w.compact()),
     ];
@@ -256,6 +257,66 @@ fn a_change_that_was_seen_stays_behind_a_failed_sync() {
                 run(&Sim::default(), &acts, seed);
             }
         }
+    }
+}
+
+/// From the first review: a `load` that waits doesn't know of a group that a killed `put` left whole.
+/// `get` shows it, so the next line of `load` must not take it away.
+#[test]
+fn a_waiting_writer_keeps_what_a_stopped_one_left() {
+    let write = |value: &str| Act::Write(vec![(value.into(), Some(value.into()))]);
+    for after in 0..8 {
+        for part in 0..60 {
+            let acts = [
+                write("1"),
+                Act::Swap,
+                Act::Trouble {
+                    after,
+                    what: Trouble::Stop,
+                    part,
+                    power: false,
+                },
+                write("3"),
+                Act::Swap,
+                write("4"),
+            ];
+            run(&Sim::default(), &acts, part as u64);
+        }
+    }
+}
+
+#[test]
+fn what_get_shows_stays_when_the_power_fails() {
+    for after in 0..8 {
+        for seed in 0..50 {
+            let (sim, _) = small_store();
+            let batch = batch_of(
+                &[(b"a".to_vec(), Some(b"new".to_vec()))],
+                &mut Model::default(),
+            );
+            let mut writer = Writer::open(&sim).unwrap();
+            sim.trouble(after, Trouble::Stop, seed);
+            let _ = writer.write(&batch);
+            sim.restart();
+            let shown = store::get(&sim, b"a").unwrap();
+            sim.power_cut(&mut Dice::new(seed as u64));
+            assert_eq!(store::get(&sim, b"a").unwrap(), shown);
+        }
+    }
+}
+
+#[test]
+fn a_stopped_compact_is_cleaned_up_by_the_next_change() {
+    let (sim, mut model) = small_store();
+    for after in 0..5 {
+        let mut writer = Writer::open(&sim).unwrap();
+        sim.trouble(after, Trouble::Stop, 5);
+        let _ = writer.compact();
+        sim.restart();
+        let batch = batch_of(&[(b"a".to_vec(), None)], &mut model);
+        Writer::open(&sim).unwrap().write(&batch).unwrap();
+        assert_eq!(sim.read(NEW_DATA), None, "after {after} steps");
+        assert_eq!(Model::read(&sim).unwrap(), model);
     }
 }
 

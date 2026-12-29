@@ -5,6 +5,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread;
@@ -428,6 +429,147 @@ fn compact_makes_the_file_small() {
     assert!(before > 400_000 && after < 14_000, "{before} to {after}");
     assert_eq!(shop.say("scan"), list);
     assert_eq!(fs::read_dir(&shop.dir).unwrap().count(), 2);
+}
+
+/// Runs a line of bash with `$MINIKV` and `$S`, the store. `None` if it hangs.
+fn bash(shop: &Shop, line: &str) -> Option<String> {
+    let output = Command::new("timeout")
+        .args(["20", "bash", "-c", line])
+        .env("MINIKV", PROGRAM)
+        .env("S", &shop.dir)
+        .output()
+        .unwrap();
+    let hangs = output.status.code() == Some(124);
+    (!hangs).then(|| String::from_utf8(output.stdout).unwrap())
+}
+
+/// From the first review: whoever reads our output may use the same store before reading on. The
+/// output is longer here than what a pipe holds, so nobody may print while holding the lock.
+#[test]
+fn a_reader_of_the_output_can_use_the_store() {
+    let shop = shop();
+    let lines: String = (0..9000)
+        .map(|i| format!("put key{i} value-of-{i}\n"))
+        .collect();
+    assert_eq!(shop.load(lines.as_bytes()).0, 0);
+    // The list shows one state, though somebody changes and compacts the store meanwhile.
+    let list = shop.say("scan").1;
+    let line = r#""$MINIKV" "$S" scan | (read -r first; echo "$first"
+        "$MINIKV" "$S" put zzz new >&2; "$MINIKV" "$S" compact >&2; "$MINIKV" "$S" put key1 new >&2; cat)"#;
+    assert_eq!(bash(&shop, line).as_deref(), Some(&list[..]));
+    let line =
+        r#""$MINIKV" "$S" scan | cut -f1 | sed 's/^/del /' | "$MINIKV" "$S" load | tail -n 1"#;
+    assert_eq!(bash(&shop, line).as_deref(), Some("ok 18003\n"));
+    assert_eq!(shop.say("scan"), ok(""));
+
+    let big = "x".repeat(500_000);
+    shop.load(format!("put big {big}").as_bytes());
+    let line = r#"(printf 'put big2 '; "$MINIKV" "$S" get big) | "$MINIKV" "$S" load"#;
+    assert_eq!(bash(&shop, line).as_deref(), Some("ok 18005\n"));
+    assert_eq!(shop.say("get big2"), ok(&format!("{big}\n")));
+
+    let line = r#"(yes 'del a' | head -n 10900; echo compact) | "$MINIKV" "$S" load |
+        (read -r x; "$MINIKV" "$S" get none; cat) | tail -n 1"#;
+    assert_eq!(bash(&shop, line).as_deref(), Some("ok 28905\n"));
+
+    // The ok of a single put, too: here the pipe is full before it.
+    let line = r#"(head -c 65536 /dev/zero; "$MINIKV" "$S" put c 1) |
+        (sleep 1; "$MINIKV" "$S" get c; cat | tr -d '\0')"#;
+    assert_eq!(bash(&shop, line).as_deref(), Some("1\nok 28906\n"));
+}
+
+#[test]
+fn compact_keeps_the_rights_of_the_file() {
+    let shop = shop();
+    shop.say("put a 1");
+    for mode in [0o600, 0o664, 0o640] {
+        fs::set_permissions(shop.data(), fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(shop.say("compact").0, 0);
+        let now = fs::metadata(shop.data()).unwrap().permissions().mode();
+        assert_eq!(now & 0o7777, mode);
+    }
+}
+
+/// The simulated disk can't say whether the real program syncs. `strace` can, where it is installed.
+#[test]
+fn every_sync_comes_before_the_ok() {
+    if Command::new("strace").arg("-V").output().is_err() {
+        eprintln!("strace is not installed, so the order of syncs was NOT tested");
+        return;
+    }
+    let shop = shop();
+    let steps = |say: &str| -> Vec<String> {
+        let trace = shop.dir.with_extension("trace");
+        let status = Command::new("strace")
+            .args([
+                "-y",
+                "-e",
+                "trace=pwrite64,fsync,fdatasync,rename,write",
+                "-o",
+            ])
+            .arg(&trace)
+            .arg(PROGRAM)
+            .arg(&shop.dir)
+            .args(say.split(' '))
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut steps: Vec<String> = Vec::new();
+        for line in fs::read_to_string(trace).unwrap().lines() {
+            let call = line.split('(').next().unwrap();
+            let path = line.split(['<', '>']).nth(1).unwrap_or("");
+            let step = match (call, path.rsplit('/').next().unwrap()) {
+                ("pwrite64", file) => format!("write {file}"),
+                ("fsync" | "fdatasync", file) => format!("sync {file}"),
+                ("rename", _) => "rename".into(),
+                ("write", _) => "ok".into(),
+                _ => continue,
+            };
+            if steps.last() != Some(&step) {
+                steps.push(step);
+            }
+        }
+        steps
+    };
+    let above = shop
+        .dir
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let above = format!("sync {above}");
+
+    let first = steps("put a 1");
+    let start = [
+        "write minikv.data.new",
+        "sync minikv.data.new",
+        "rename",
+        "sync shop",
+        &above,
+    ];
+    assert_eq!(first[..5], start);
+    let change = [
+        "write minikv.data",
+        "sync minikv.data",
+        "write minikv.data",
+        "sync minikv.data",
+        "ok",
+    ];
+    let note = ["write minikv.note", "sync minikv.note", "sync shop"];
+    assert_eq!(first[first.len() - 8..], [&note[..], &change].concat());
+    assert_eq!(steps("put a 2"), change);
+    let compact = [
+        "write minikv.data.new",
+        "sync minikv.data.new",
+        "rename",
+        "sync shop",
+        "ok",
+    ];
+    assert_eq!(steps("compact"), compact);
+    assert_eq!(steps("del a"), [&["sync shop"][..], &change].concat());
 }
 
 /// A limit on the size of files acts like a full disk.

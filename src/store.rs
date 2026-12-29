@@ -1,9 +1,9 @@
 //! What is written when, so that an `ok` holds, and what is read.
 //!
-//! Whoever calls this holds the folder's lock.
+//! Whoever calls this holds the folder's lock. Only a [`Listing`] needs none: nobody may print while
+//! holding the lock, because whoever reads the output may be waiting for the same lock.
 
 use std::collections::BTreeMap;
-use std::io::Write;
 
 use crate::error::{Doing, Error, Result};
 use crate::folder::{DataFile, Folder};
@@ -49,17 +49,31 @@ pub fn get<F: Folder>(folder: &F, key: &[u8]) -> Result<Option<Vec<u8>>> {
     Ok(found)
 }
 
-/// Hands every key and its value to `print`, sorted by the bytes of the keys.
-pub fn scan<F: Folder>(folder: &F, print: Take<'_>) -> Result<()> {
+/// The whole store as it was at one moment. What it points at never changes any more: writers only add
+/// to the file behind it, and `compact` makes a new file while this one stays open here.
+pub struct Listing<F> {
+    file: F,
+    places: BTreeMap<Vec<u8>, Place>,
+}
+
+/// `None` if there is no store.
+pub fn list<F: Folder>(folder: &F) -> Result<Option<Listing<F::File>>> {
     let Some(file) = open_data(folder, false)? else {
-        return Ok(());
+        return Ok(None);
     };
     let (_, places) = check_and_list(&file)?;
     make_safe(&file)?;
-    for (key, place) in places {
-        print(&key, &format::value_at(&file, &key, place)?)?;
+    Ok(Some(Listing { file, places }))
+}
+
+impl<F: DataFile> Listing<F> {
+    /// Hands over every key and its value, sorted by the bytes of the keys. Needs no lock.
+    pub fn each(&self, take: Take<'_>) -> Result<()> {
+        for (key, place) in &self.places {
+            take(key, &format::value_at(&self.file, key, *place)?)?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// A writer that was killed may have left changes that aren't safe yet. What we show must not be gone
@@ -134,9 +148,10 @@ impl<'f, F: Folder> Writer<'f, F> {
     pub fn open(folder: &'f F) -> Result<Self> {
         let file = match open_data(folder, true)? {
             Some(file) => file,
-            None => write_data(folder, 0, &mut |_| Ok(()))?,
+            None => write_data(folder, None, 0, &mut |_| Ok(()))?.0,
         };
         let checked = format::check(&file, &mut |_| {})?;
+        clean_up(folder);
         if !folder.exists(NOTE).doing("opening the store")? {
             finish_making(folder).doing("making the store")?;
         }
@@ -166,9 +181,11 @@ impl<'f, F: Folder> Writer<'f, F> {
     }
 
     fn nothing_changed(&self) -> std::io::Result<bool> {
+        // A longer file can hold a group that a stopped program left, whole but without its slot. It
+        // counts, and `get` may have shown it already.
         if self.checked.unfinished
             || !self.folder.is_current(DATA, &self.file)?
-            || self.file.size()? < self.checked.state.end
+            || self.file.size()? != self.checked.state.end
         {
             return Ok(false);
         }
@@ -264,27 +281,37 @@ impl<'f, F: Folder> Writer<'f, F> {
     pub fn compact(&mut self) -> Result<()> {
         let (checked, places) = check_and_list(&self.file)?;
         let old = &self.file;
-        let file = write_data(self.folder, checked.state.writes, &mut |add| {
+        let writes = checked.state.writes;
+        let (file, checked) = write_data(self.folder, Some(old), writes, &mut |add| {
             for (key, place) in &places {
                 add(key, &format::value_at(old, key, *place)?)?;
             }
             Ok(())
         })?;
         self.folder.sync().doing("compacting the store")?;
-        self.checked = format::check(&file, &mut |_| {})?;
+        self.checked = checked;
         self.file = file;
         self.fresh = true;
         Ok(())
     }
 }
 
-/// Makes a whole data file under another name, and gives it its name when it is safe.
+/// A `compact` that was stopped leaves its new file behind. Nobody needs it, but it takes room.
+fn clean_up<F: Folder>(folder: &F) {
+    if let Ok(true) = folder.exists(NEW_DATA) {
+        let _ = folder.remove(NEW_DATA);
+    }
+}
+
+/// Makes a whole data file under another name, and gives it its name when it is safe and checks out.
+/// It belongs to the same user as `old` and has the same rights.
 fn write_data<F: Folder>(
     folder: &F,
+    old: Option<&F::File>,
     writes: u64,
     fill: &mut dyn FnMut(Take<'_>) -> Result<()>,
-) -> Result<F::File> {
-    let made = fill_new_data(folder, writes, fill);
+) -> Result<(F::File, Checked)> {
+    let made = fill_new_data(folder, old, writes, fill);
     if made.is_err() {
         let _ = folder.remove(NEW_DATA);
     }
@@ -293,11 +320,12 @@ fn write_data<F: Folder>(
 
 fn fill_new_data<F: Folder>(
     folder: &F,
+    old: Option<&F::File>,
     writes: u64,
     fill: &mut dyn FnMut(Take<'_>) -> Result<()>,
-) -> Result<F::File> {
+) -> Result<(F::File, Checked)> {
     const DOING: &str = "writing a new file for the store";
-    let file = folder.create(NEW_DATA).doing(DOING)?;
+    let file = folder.create(NEW_DATA, old).doing(DOING)?;
     let mut at = LOG_START;
     let mut group = GroupWriter::new(State::EMPTY);
     fill(&mut |key, value| {
@@ -319,26 +347,20 @@ fn fill_new_data<F: Folder>(
     };
     file.write_at(&format::head(first), 0).doing(DOING)?;
     file.sync().doing(DOING)?;
+    let checked = format::check(&file, &mut |_| {})?;
+    if checked.state != first {
+        return Err(std::io::Error::other("it reads back differently")).doing(DOING);
+    }
     folder.rename(NEW_DATA, DATA).doing(DOING)?;
-    Ok(file)
+    Ok((file, checked))
 }
 
 /// The data file is there. The note comes after it, and only when all names are safe.
 fn finish_making<F: Folder>(folder: &F) -> std::io::Result<()> {
     folder.sync()?;
     folder.sync_parents()?;
-    let note = folder.create(NOTE)?;
+    let note = folder.create(NOTE, None)?;
     note.write_at(NOTE_TEXT, 0)?;
     note.sync()?;
     folder.sync()
-}
-
-/// Prints a list as `scan` does.
-pub fn print_scan<F: Folder>(folder: &F, out: &mut dyn Write) -> Result<()> {
-    scan(folder, &mut |key, value| {
-        for part in [key, b"\t", value, b"\n"] {
-            out.write_all(part).doing(crate::cli::PRINTING)?;
-        }
-        Ok(())
-    })
 }

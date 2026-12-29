@@ -9,7 +9,7 @@ use crate::folder::{Folder, RealFolder};
 use crate::format::{MAX_KEY, MAX_VALUE};
 use crate::store::{self, Batch, Writer};
 
-pub const PRINTING: &str = "printing the answer";
+const PRINTING: &str = "printing the answer";
 
 const USAGE: &str = "minikv <dir> put K V | del K | get K | scan | compact | load
 K has 1 to 1024 bytes, V has 0 to 1000000 bytes.
@@ -64,10 +64,7 @@ fn run(args: &[OsString]) -> Result<u8> {
         }
         [b"get", key] => {
             sizes_fit(key, b"")?;
-            let Some(folder) = open_to_read(dir)? else {
-                return Ok(1);
-            };
-            let Some(mut value) = store::get(&folder, key)? else {
+            let Some(Some(mut value)) = read(dir, |folder| store::get(folder, key))? else {
                 return Ok(1);
             };
             value.push(b'\n');
@@ -75,9 +72,14 @@ fn run(args: &[OsString]) -> Result<u8> {
             Ok(0)
         }
         [b"scan"] => {
-            if let Some(folder) = open_to_read(dir)? {
+            if let Some(Some(list)) = read(dir, store::list)? {
                 let mut out = BufWriter::with_capacity(1 << 16, out);
-                store::print_scan(&folder, &mut out)?;
+                list.each(&mut |key, value| {
+                    for part in [key, b"\t", value, b"\n"] {
+                        out.write_all(part).doing(PRINTING)?;
+                    }
+                    Ok(())
+                })?;
                 out.flush().doing(PRINTING)?;
             }
             Ok(0)
@@ -106,12 +108,21 @@ fn open_or_make(dir: &OsStr) -> Result<RealFolder> {
     RealFolder::open_or_make(dir).doing("opening the folder of the store")
 }
 
-fn open_to_read(dir: &OsStr) -> Result<Option<RealFolder>> {
-    let folder = RealFolder::open(dir).doing("opening the folder of the store")?;
-    if let Some(folder) = &folder {
-        folder.lock(false).doing("waiting for the store")?;
-    }
-    Ok(folder)
+/// Reads something while nobody writes. `None` if the folder isn't there. The lock is gone afterwards:
+/// nobody may print while holding it, because whoever reads the output may want it too.
+fn read<T>(dir: &OsStr, what: impl FnOnce(&RealFolder) -> Result<T>) -> Result<Option<T>> {
+    let Some(folder) = RealFolder::open(dir).doing("opening the folder of the store")? else {
+        return Ok(None);
+    };
+    locked(&folder, false, || what(&folder)).map(Some)
+}
+
+/// Does something with the lock, and only that: see [`read`].
+fn locked<F: Folder, T>(folder: &F, alone: bool, what: impl FnOnce() -> Result<T>) -> Result<T> {
+    folder.lock(alone).doing("waiting for the store")?;
+    let done = what();
+    folder.unlock().doing("waiting for the store")?;
+    done
 }
 
 fn change(
@@ -120,10 +131,12 @@ fn change(
     what: impl FnOnce(&mut Writer<RealFolder>) -> Result<()>,
 ) -> Result<u8> {
     let folder = open_or_make(dir)?;
-    folder.lock(true).doing("waiting for the store")?;
-    let mut writer = Writer::open(&folder)?;
-    what(&mut writer)?;
-    print(out, format!("ok {}\n", writer.writes()).as_bytes())?;
+    let writes = locked(&folder, true, || {
+        let mut writer = Writer::open(&folder)?;
+        what(&mut writer)?;
+        Ok(writer.writes())
+    })?;
+    print(out, format!("ok {writes}\n").as_bytes())?;
     Ok(0)
 }
 
@@ -244,10 +257,7 @@ impl<'r> Lines<'r> {
 /// time costs two waits for the disk; the `ok` of all of them comes before the next wait for input.
 /// While it waits for input, others can use the store.
 pub fn load<F: Folder>(folder: &F, input: &mut dyn Read, out: &mut dyn Write) -> Result<()> {
-    const WAITING: &str = "waiting for the store";
-    folder.lock(true).doing(WAITING)?;
-    let mut writer = Writer::open(folder)?;
-    folder.unlock().doing(WAITING)?;
+    let mut writer = locked(folder, true, || Writer::open(folder))?;
 
     let mut lines = Lines::new(input);
     let mut batch = Batch::default();
@@ -273,24 +283,24 @@ pub fn load<F: Folder>(folder: &F, input: &mut dyn Read, out: &mut dyn Write) ->
             Next::Wait | Next::End => {}
         }
 
-        if !batch.is_empty() || compact {
-            let mut answer = Vec::new();
-            folder.lock(true).doing(WAITING)?;
-            writer.refresh()?;
-            let first = writer.writes() + 1;
-            writer.write(&batch)?;
-            for n in first..=writer.writes() {
-                writeln!(answer, "ok {n}").doing(PRINTING)?;
-            }
+        if !batch.is_empty() {
+            let numbers = locked(folder, true, || {
+                writer.refresh()?;
+                let first = writer.writes() + 1;
+                writer.write(&batch)?;
+                Ok(first..=writer.writes())
+            })?;
+            let answer: String = numbers.map(|n| format!("ok {n}\n")).collect();
+            print(out, answer.as_bytes())?;
             batch = Batch::default();
-            if compact {
-                // The lines before this one are done, whatever becomes of it.
-                print(out, &answer)?;
+        }
+        if compact {
+            let writes = locked(folder, true, || {
+                writer.refresh()?;
                 writer.compact()?;
-                answer = format!("ok {}\n", writer.writes()).into_bytes();
-            }
-            folder.unlock().doing(WAITING)?;
-            print(out, &answer)?;
+                Ok(writer.writes())
+            })?;
+            print(out, format!("ok {writes}\n").as_bytes())?;
         }
         if let Some(e) = stop {
             return Err(Error::Usage(format!(

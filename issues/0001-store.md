@@ -34,7 +34,7 @@ The answers (an AI plays the user and wrote them):
 
 # What was chosen later
 
-* **Files.** The store is `minikv.data` in the folder. `minikv.note` is a line of text that is written once: if it is there and the data isn't, the data was lost, and every command ends with 3. `minikv.data.new` exists only while `compact` runs. A copy of `minikv.data` alone is a full backup. Folders above `<dir>` that are missing are made too.
+* **Files.** The store is `minikv.data` in the folder. `minikv.note` is a line of text that is written once: if it is there and the data isn't, the data was lost, and every command ends with 3. `minikv.data.new` exists only while `compact` runs; if that is stopped, the next change takes it away. `compact` keeps the rights of the file, and its owner as far as the system allows it. A copy of `minikv.data` alone is a full backup. Folders above `<dir>` that are missing are made too.
 * **Damage that can't be seen.** If both files are gone, the folder looks like one without a store. If somebody puts an older copy of `minikv.data` there, that is a right store, only an older one.
 * **When it is safe.** Each change is written and synced, then a short note of how far the file goes is written and synced, then `ok` is printed. So the program can tell a change that was cut off (no note of it) from damage (the note speaks of it). How this works is at the top of `src/format.rs`.
 * **`load` writes lines together** if they have already arrived, because each sync takes time. Their `ok`s come together, before it waits for more input. If the disk gets full or the program is killed, none of the lines without an `ok` in such a group are there, or all of them.
@@ -42,4 +42,4 @@ The answers (an AI plays the user and wrote them):
 * **Big values.** Linux allows about 128 KB for one argument of a command. Longer values have to come through `load`.
 * **Line ends from Windows.** A `\r` at the end of a line belongs to the value. `compact\r` is a wrong line.
 * **`del K ` with a space behind K** is a wrong line, because K has no space in it.
-* **Waiting.** The lock is on the folder itself and goes away with the program, so nothing stays locked after a kill. `get` and `scan` can run side by side.
+* **Waiting.** The lock is on the folder itself and goes away with the program, so nothing stays locked after a kill. `get` and `scan` can run side by side. Nothing is printed while the lock is held, so whoever reads the output can use the same store meanwhile, and `scan` still shows the store as it was at one moment.
