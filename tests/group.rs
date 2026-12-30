@@ -357,6 +357,76 @@ fn a_no_waits_for_what_made_it_one() {
     }
 }
 
+/// The leader's program is held up, here by its disk. Meanwhile the others have a new leader. The old one must
+/// not say `no` because of what it knew before.
+#[test]
+fn a_leader_that_was_held_up_says_no_wrong_no() {
+    let mut tried = 0;
+    for seed in 0..40 {
+        let mut group = working(3, seed);
+        group.insist(&[0], put("seat", "taken"));
+        let old = group.leader().unwrap();
+        group.set_disk_time(old, 1900);
+        group.run_until(|group| !group.member(old).unwrap().journal().settled_is_news());
+        group.alone(old);
+        let start = group.now;
+        group.insist(&[(old + 1) % 3], put("seat", "free"));
+        if group.now - start > 3500 {
+            continue;
+        }
+        tried += 1;
+        let place = group.ask(old, swap("seat", "free", "a"));
+        group.set_disk_time(old, 0);
+        group.run(6000);
+        let no = Reply::Answers(vec![Answer::No]);
+        assert_ne!(group.heard(place), Some(&no), "seed {seed}");
+        group.all_ways();
+        group.check();
+    }
+    assert!(tried > 10, "{tried}");
+}
+
+/// The leader forgets the keys whose newest write is settled, but no others.
+#[test]
+fn many_keys_and_a_write_that_is_not_settled() {
+    for seed in 0..20 {
+        let mut group = Group::new(3, seed);
+        group.limits = Some(Limits {
+            append: 100_000,
+            unsettled: 100_000,
+            big: 1000,
+            forward: 100_000,
+            keys: 10,
+        });
+        group.start_all();
+        group.insist(&[0], put("seat", "free"));
+        let leader = group.leader().unwrap();
+        group.insist(&[leader], swap("milk", "x", "y"));
+        // While these become settled, the next one is in the list already.
+        group.run(1000);
+        group.slow = 300;
+        let many = (0..100).map(|i| Op::Put(format!("k{i}").into(), b"1".to_vec()));
+        group.ask(leader, many.collect());
+        group.run(25);
+        let end = group.member(leader).unwrap().journal().last().index;
+        group.ask(leader, put("seat", "ann"));
+        let journal = |group: &Group| {
+            let journal = group.member(leader).unwrap().journal();
+            (journal.settled(), journal.last().index)
+        };
+        group.run_until(|group| journal(group).0 >= end);
+        assert_eq!(journal(&group), (end, end + 1), "too early or too late");
+        let first = group.ask(leader, swap("seat", "free", "bob"));
+        let second = group.ask(leader, swap("seat", "ann", "cem"));
+        group.run(3000);
+        let no = Reply::Answers(vec![Answer::No]);
+        assert_eq!(group.heard(first), Some(&no));
+        let done = group.heard(second);
+        assert!(matches!(done, Some(Reply::Answers(a)) if matches!(a[..], [Answer::Ok(_)])));
+        group.check();
+    }
+}
+
 /// Lines that are sent together: each one sees what those in front of it did. The big new values come back
 /// from the leader only as a number, and that has to be the right one, also behind a `no`.
 #[test]
@@ -368,6 +438,7 @@ fn swaps_that_are_sent_together() {
             unsettled: 10_000,
             big: 100,
             forward: 50_000,
+            keys: 1000,
         });
         group.start_all();
         group.insist(&[0], put("a", "0"));
@@ -743,36 +814,48 @@ fn a_slow_disk() {
     }
 }
 
-/// Two of three nodes are left, and one of them has a slow disk. Both are needed for everything.
+/// Two of three nodes are left, and one of them has a slow disk. Both are needed for everything. Now and then
+/// a line just misses a round and gets `retry` for that, so not every group is quick.
 #[test]
 fn a_slow_disk_with_one_node_off() {
-    for disk_time in [500, 900, 1300, 1500, 1700, 1900] {
-        for (leader_dies, clients) in [(true, 2), (true, 6), (false, 2), (false, 6)] {
-            for seed in 0..6 {
-                let mut group = working(3, seed);
-                let leader = group.leader().unwrap();
-                let (off, slow) = match leader_dies {
-                    true => (leader, (leader + 1) % 3),
-                    false => ((leader + 1) % 3, leader),
-                };
-                group.set_disk_time(slow, disk_time);
-                group.stop(off, false);
-                let line = |k: usize, n: usize| match k % 2 {
-                    0 => Op::Put(format!("k{k}").into(), format!("{k}.{n}").into()),
-                    _ => Op::Get(b"milk".into()),
-                };
-                let longest = group.longest_wait(clients, 40_000, line);
-                // One round at the disk after the other. A new leader needs one more, for the vote.
-                let limit = match leader_dies {
-                    true => 2500 + 6 * disk_time,
-                    false => 500 + 4 * disk_time,
-                };
-                let case = format!("{disk_time} {leader_dies} {clients} {seed}: {longest}");
-                assert!(longest < limit, "{case}");
-                group.set_disk_time(slow, 0);
-                group.check();
-            }
+    std::thread::scope(|scope| {
+        for disk_time in [500, 900, 1300, 1500, 1700, 1900] {
+            scope.spawn(move || slow_disk_with_one_node_off(disk_time));
         }
+    });
+}
+
+fn slow_disk_with_one_node_off(disk_time: u64) {
+    const SEEDS: u64 = 20;
+    for (leader_dies, clients) in [(true, 2), (true, 6), (false, 2), (false, 6)] {
+        let mut slow_ones = 0;
+        for seed in 0..SEEDS {
+            let mut group = working(3, seed);
+            let leader = group.leader().unwrap();
+            let (off, slow) = match leader_dies {
+                true => (leader, (leader + 1) % 3),
+                false => ((leader + 1) % 3, leader),
+            };
+            group.set_disk_time(slow, disk_time);
+            group.stop(off, false);
+            let line = |k: usize, n: usize| match k % 2 {
+                0 => Op::Put(format!("k{k}").into(), format!("{k}.{n}").into()),
+                _ => Op::Get(b"milk".into()),
+            };
+            let longest = group.longest_wait(clients, 40_000, line);
+            // One round at the disk after the other. A new leader needs one more, for the vote.
+            let (limit, most) = match leader_dies {
+                true => (2500 + 6 * disk_time, 2500 + 10 * disk_time),
+                false => (500 + 4 * disk_time, 500 + 4 * disk_time),
+            };
+            let case = format!("{disk_time} {leader_dies} {clients} {seed}: {longest}");
+            assert!(longest < most, "{case}");
+            slow_ones += (longest >= limit) as u64;
+            group.set_disk_time(slow, 0);
+            group.check();
+        }
+        let case = format!("{disk_time} {leader_dies} {clients}: {slow_ones} of {SEEDS}");
+        assert!(slow_ones * 5 <= SEEDS, "{case}");
     }
 }
 
@@ -951,6 +1034,7 @@ fn a_big_line_that_waits_does_not_come_late() {
             unsettled: 1000,
             big: 100,
             forward: 5000,
+            keys: 1000,
         });
         group.start_all();
         group.insist(&[0], put("milk", "1"));
@@ -994,6 +1078,7 @@ fn more_work_than_the_network_can_do_at_once() {
             unsettled: 21_000,
             big: 160,
             forward: 10_400,
+            keys: 1000,
         });
         group.start_all();
         group.insist(&[0], put("big", &"x".repeat(10_000)));

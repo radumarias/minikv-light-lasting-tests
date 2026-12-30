@@ -13,6 +13,9 @@
 //!
 //! The leader answers it after it has asked the others once more whether it still is the leader, and more
 //! than half said yes. So it can't be one that was replaced meanwhile and doesn't know the newest writes.
+//! And it waits until everything is settled that was in its list when the `get` came. Otherwise somebody who
+//! got `retry` for a write and looks with `get` whether it was done could see the old value, and the write
+//! would be done all the same a moment later.
 //!
 //! Another node that passed the `get` on hears only how far the list was settled then. As soon as its own
 //! list is settled that far, it answers from its own disk. So big values don't go over the network for
@@ -125,6 +128,8 @@ pub struct Limits {
     pub big: usize,
     /// So many bytes of big lines are passed on to the leader at once.
     pub forward: usize,
+    /// For the next `swap`, the leader remembers so many keys more than it has to.
+    pub keys: usize,
 }
 
 const LIMITS: Limits = Limits {
@@ -132,6 +137,7 @@ const LIMITS: Limits = Limits {
     unsettled: 2 << 20,
     big: 16 << 10,
     forward: 1 << 20,
+    keys: 1000,
 };
 
 #[derive(Debug)]
@@ -226,8 +232,15 @@ struct Lead {
     /// The last time that something was settled, or that there was nothing to settle.
     got_on: Clock,
 
-    /// Each one waits for the answers to a beat.
-    reads: Vec<(u64, Ask)>,
+    reads: Vec<Read>,
+}
+
+/// The leader can answer it when more than half of the others have answered to this beat.
+struct Read {
+    ask: Ask,
+    beat: u64,
+    /// And when everything is settled that was in the list then. `None` if that isn't known yet.
+    index: Option<u64>,
 }
 
 struct Unsettled {
@@ -261,17 +274,13 @@ impl Lead {
         key: &[u8],
         value: &[u8],
     ) -> Result<bool> {
-        let (settled, last) = (journal.settled(), journal.last().index);
-        let end = last + self.unsaved.len() as u64;
+        let last = journal.last().index;
         let newest = self.newest.get_or_insert_with(|| {
             let unsaved = (last + 1..).zip(&self.unsaved);
             let unsaved = unsaved.filter_map(|(index, entry)| Some((index, entry.what.key()?)));
             let all = journal.unsettled_keys().chain(unsaved);
             all.map(|(index, key)| (key.to_vec(), index)).collect()
         });
-        if newest.len() as u64 > 1000 + 2 * (end - settled) {
-            newest.retain(|_, index| *index > settled);
-        }
         let index = newest.get(key).copied();
         match index.and_then(|index| index.checked_sub(last + 1)) {
             Some(place) => match &self.unsaved[place as usize].what {
@@ -279,6 +288,16 @@ impl Lead {
                 _ => Ok(false),
             },
             None => journal.is_value(key, index, value),
+        }
+    }
+
+    /// Keys whose newest entry is settled needn't be known any more. `more`: so many of them are no harm.
+    fn forget_settled(&mut self, settled: u64, end: u64, more: usize) {
+        if let Some(newest) = &mut self.newest {
+            if newest.len() > more + 2 * (end - settled) as usize {
+                newest.retain(|_, index| *index > settled);
+                newest.shrink_to(2 * newest.len());
+            }
         }
     }
 
@@ -898,8 +917,8 @@ impl<F: Folder> Member<F> {
             for ask in lead.small.into_iter().chain(big) {
                 self.give_back(ask);
             }
-            for (_, ask) in lead.reads {
-                self.give_back(ask);
+            for read in lead.reads {
+                self.give_back(read.ask);
             }
             for write in lead.writes {
                 self.answer(write.asker, Reply::Unknown);
@@ -1053,21 +1072,28 @@ impl<F: Folder> Member<F> {
                     other.doubts = true;
                 }
             }
+            let settled = self.journal.settled();
             let stands = now >= lead.got_on + STANDSTILL;
-            let late = |write: &Unsettled| {
-                stands && now >= write.since + WRITE || now >= write.since + LONGEST
-            };
+            let is_late = |since: Clock| stands && now >= since + WRITE || now >= since + LONGEST;
+            let late = |write: &Unsettled| is_late(write.since);
             let mut over = Vec::new();
             while lead.writes.front().is_some_and(late) {
                 let write = lead.writes.pop_front().unwrap();
                 lead.unsettled_bytes -= write.bytes;
                 over.push(write.asker);
             }
-            let (late, reads): (Vec<_>, _) = std::mem::take(&mut lead.reads)
-                .into_iter()
-                .partition(|(_, ask)| now >= ask.since + WRITE);
+            let (late, reads): (Vec<_>, _) =
+                std::mem::take(&mut lead.reads)
+                    .into_iter()
+                    .partition(|read: &Read| {
+                        // As long as it waits for writes, it has as much time as they have.
+                        match read.index.is_some_and(|index| index > settled) {
+                            true => is_late(read.ask.since),
+                            false => now >= read.ask.since + WRITE,
+                        }
+                    });
             lead.reads = reads;
-            over.extend(late.iter().map(|(_, ask)| ask.asker));
+            over.extend(late.iter().map(|read| read.ask.asker));
             for asker in over {
                 self.answer(asker, Reply::Unknown);
             }
@@ -1321,7 +1347,9 @@ impl<F: Folder> Member<F> {
         };
         if ask.ops[0].is_get() {
             lead.beat_now = true;
-            lead.reads.push((lead.beat + 1, ask));
+            let beat = lead.beat + 1;
+            let index = None;
+            lead.reads.push(Read { ask, beat, index });
         } else if old || ask.bytes() <= self.limits.big {
             lead.small.push_back(ask);
         } else {
@@ -1484,6 +1512,10 @@ impl<F: Folder> Member<F> {
                 beat,
             });
         }
+        let end = before.index + lead.unsaved.len() as u64;
+        for read in &mut lead.reads {
+            read.index.get_or_insert(end);
+        }
         // As much of it as is sent at once.
         let mut entries = Vec::new();
         let mut bytes = 0;
@@ -1584,6 +1616,8 @@ impl<F: Folder> Member<F> {
             lead.got_on = now;
         }
         let settled = self.journal.settled();
+        let end = last + lead.unsaved.len() as u64;
+        lead.forget_settled(settled, end, self.limits.keys);
         let beat = more_than_half(lead, self.me, lead.beat, |other| other.beat);
         let is_sure = |write: &Unsettled| write.last <= settled && write.beat <= beat;
         let mut done = Vec::new();
@@ -1657,14 +1691,15 @@ impl<F: Folder> Member<F> {
             if settled >= lead.start {
                 let beat = more_than_half(lead, self.me, lead.beat, |other| other.beat);
                 let reads = std::mem::take(&mut lead.reads);
-                for (needs, ask) in reads {
-                    match ask.asker {
-                        _ if needs > beat => lead.reads.push((needs, ask)),
+                for read in reads {
+                    let is_ready = read.index.is_some_and(|index| index <= settled);
+                    match read.ask.asker {
+                        _ if read.beat > beat || !is_ready => lead.reads.push(read),
                         // It has all of it itself, or soon will.
                         Asker::Node { node, number } => {
                             settled_at.push(Asker::Node { node, number });
                         }
-                        _ => ready.push(ask),
+                        _ => ready.push(read.ask),
                     }
                 }
             }

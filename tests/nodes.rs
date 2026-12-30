@@ -576,6 +576,34 @@ fn clients_that_read_nothing_cost_little() {
     }
 }
 
+/// After one `swap`, the node looks at all writes for the next one. That must not cost memory for ever.
+#[test]
+fn many_new_keys_after_a_swap_cost_little() {
+    let group = started(1);
+    assert_eq!(group.insist(&[0], "swap a b c"), "no");
+    let memory = || -> usize {
+        let pid = group.running[0].as_ref().unwrap().id();
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        let used = status.lines().find_map(|line| line.strip_prefix("VmRSS:"));
+        used.unwrap()
+            .trim()
+            .trim_end_matches(" kB")
+            .parse()
+            .unwrap()
+    };
+    let mut client = group.connect(0).unwrap();
+    let before = memory();
+    for round in 0..4 {
+        let lines = (0..100_000).flat_map(|i| {
+            let key = format!("job-{round}-{i}-{}", "x".repeat(100));
+            [format!("put {key} 1"), format!("del {key}")]
+        });
+        client.insist_together(&lines.collect::<Vec<_>>());
+    }
+    let more = memory().saturating_sub(before);
+    assert!(more < 20_000, "{more} kB more");
+}
+
 #[test]
 fn very_many_clients() {
     let group = started(1);

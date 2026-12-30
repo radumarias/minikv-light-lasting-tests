@@ -221,6 +221,7 @@ impl Group {
                         unsettled: 1,
                         big: 0,
                         forward: 1,
+                        keys: 0,
                     };
                 }
                 if let Some(limits) = self.limits {
@@ -920,7 +921,13 @@ impl History {
         let answered = |a: &&Asked| matches!(a.heard, Some((_, Reply::Answers(_))));
         let oks = self.all.iter().filter(answered);
         let oks = oks.filter(|a| !a.ops[0].is_get());
-        let mut known: Vec<(u64, usize)> = Vec::new();
+        // Whoever got `retry` looks with `get` whether it was done. If it was, that has to be seen then.
+        let retry = |a: &&Asked| matches!(a.heard, Some((_, Reply::Unknown)));
+        let retries = self.all.iter().filter(retry);
+        let retries: Vec<u64> = retries.map(|a| a.asked).collect();
+        let unsure = writes.iter().filter(|(asked, ..)| retries.contains(asked));
+        let mut known: Vec<(u64, usize)> =
+            unsure.map(|(_, heard, place)| (*heard, *place)).collect();
         for asked in oks {
             if let Some((heard, Reply::Answers(answers))) = &asked.heard {
                 for answer in answers {
