@@ -6,8 +6,8 @@ use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use minikv::crc;
 use minikv::node::journal::{Entry, Pos, What};
-use minikv::node::member::Member;
-use minikv::node::message::{Answer, Body, Message, Op, Reply, FRAME};
+use minikv::node::member::{Member, Out};
+use minikv::node::message::{Answer, Body, Message, Op, Reply, Sent, FRAME};
 use minikv_testkit::Sim;
 
 #[derive(Arbitrary, Debug)]
@@ -50,6 +50,7 @@ fuzz_target!(|data: (&[u8], Vec<(bool, [u8; 3], u8, bool, u8, Say)>)| {
 
     let mut now = 1;
     let mut member = Member::open(Sim::default(), 0, "a:1,b:1,c:1", 1, now).unwrap();
+    let mut first_number = 0u64;
     member.link(1, true);
     member.link(2, true);
     for (number, (second, known, id, sure, group, say)) in says.into_iter().enumerate() {
@@ -75,13 +76,20 @@ fuzz_target!(|data: (&[u8], Vec<(bool, [u8; 3], u8, bool, u8, Say)>)| {
                 let entries = entries.into_iter().map(|(more, key)| {
                     let start = more % 4 == 0;
                     last = last.saturating_add(start as u8);
-                    Entry {
+                    if more % 16 == 1 {
+                        return Sent::Yours {
+                            term: last as u64,
+                            number: first_number.wrapping_add(key as u64 % 8),
+                            op: more as u32 / 128,
+                        };
+                    }
+                    Sent::New(Entry {
                         term: last as u64,
                         what: match start {
                             true => What::Start(key as u64),
                             false => What::Put(vec![key], vec![more]),
                         },
-                    }
+                    })
                 });
                 Body::Append {
                     term: term as u64,
@@ -95,6 +103,7 @@ fuzz_target!(|data: (&[u8], Vec<(bool, [u8; 3], u8, bool, u8, Say)>)| {
                 term: term as u64,
                 beat: beat as u64,
                 yes,
+                whole: index % 8 == 1,
                 index: index as u64,
             },
             Say::Beat(term, beat, settled, clock) => Body::Beat {
@@ -115,16 +124,19 @@ fuzz_target!(|data: (&[u8], Vec<(bool, [u8; 3], u8, bool, u8, Say)>)| {
                 ops: ops(kinds),
             },
             Say::Done(number, how, answers) => Body::Done {
-                number: number as u64,
+                // The numbers start somewhere, so this one has to be found out.
+                number: first_number.wrapping_add(number as u64 % 8),
                 reply: match how {
+                    None if answers % 2 == 1 => Reply::SettledAt(answers as u64 / 2),
                     None => Reply::Unknown,
                     Some(false) => Reply::Refused,
                     Some(true) => Reply::Answers(vec![Answer::Missing; answers as usize]),
                 },
             },
             Say::Ask(kinds) => {
+                let gets = kinds.first().is_some_and(|kind| kind % 2 == 1);
                 let mut ops = ops(kinds);
-                ops.retain(|op| !op.is_get());
+                ops.retain(|op| op.is_get() == gets);
                 if !ops.is_empty() {
                     member.ask(number as u64, ops, now);
                 }
@@ -132,10 +144,17 @@ fuzz_target!(|data: (&[u8], Vec<(bool, [u8; 3], u8, bool, u8, Say)>)| {
             }
             Say::Wait(time) => {
                 now += time as u64 % 3000;
-                if member.tick(now).and_then(|()| member.round(now)).is_err() {
+                let done = member.tick(now).and_then(|()| member.round(now));
+                if done.and_then(|()| member.save(now)).is_err() {
                     return;
                 }
-                member.take_out();
+                for out in member.take_out() {
+                    if let Out::Send(_, message) = out {
+                        if let (Body::Forward { number, .. }, 0) = (message.body, first_number) {
+                            first_number = number;
+                        }
+                    }
+                }
                 continue;
             }
         };

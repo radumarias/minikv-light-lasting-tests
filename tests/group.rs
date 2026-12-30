@@ -1,7 +1,7 @@
 //! A group of nodes in memory. Time, the network and the disks are simulated, so every kind of trouble
 //! can come at every moment.
 
-use minikv::node::member::Member;
+use minikv::node::member::{Limits, Member};
 use minikv::node::message::{Answer, Op, Reply};
 use minikv_testkit::group::{Group, GroupAct};
 use minikv_testkit::Trouble;
@@ -142,7 +142,7 @@ fn half_of_the_nodes_say_nothing_but_retry() {
         for ops in [get("milk"), put("milk", "3")] {
             for node in nodes - nodes / 2..nodes {
                 let place = group.ask(node, ops.clone());
-                group.run(4000);
+                group.run(6000);
                 let heard = group.heard(place);
                 assert!(matches!(heard, Some(Reply::Unknown | Reply::Refused)));
             }
@@ -165,7 +165,7 @@ fn a_cut_off_leader_gives_no_old_answers() {
             group.insist(&others, put("milk", "3"))[..],
             [Answer::Ok(_)]
         ));
-        group.run(4000);
+        group.run(6000);
         for place in [write, read] {
             assert!(!matches!(
                 group.heard(place),
@@ -218,7 +218,7 @@ fn a_lost_folder_waits_for_all_others() {
         assert!(!group.member(1).is_some_and(Member::is_sure));
         for node in [1, 2] {
             let place = group.ask(node, get("milk"));
-            group.run(4000);
+            group.run(6000);
             assert!(!matches!(
                 group.heard(place),
                 Some(Reply::Answers(_)) | None
@@ -341,19 +341,20 @@ fn a_node_that_was_seen_once_is_remembered() {
 /// client was told `retry` and has gone on.
 #[test]
 fn a_write_on_a_broken_way_does_not_come_late() {
-    for seed in 0..60 {
+    for seed in 0..120 {
         let mut group = working(3, seed);
         let leader = group.leader().unwrap();
         let other = (leader + 1) % 3;
         group.run(300);
-        group.slow = 1000;
+        // On its way for longer than the client waits, or not.
+        group.slow = if seed % 2 == 0 { 1000 } else { 9000 };
         let first = group.ask(other, put("milk", "old"));
         group.run(30);
         group.slow = 5;
         group.set_way(other, leader, false);
         group.run_until(|group| group.heard(first).is_some());
         group.insist(&[leader], put("milk", "new"));
-        group.run(3000);
+        group.run(9000);
         group.all_ways();
         assert_eq!(group.insist(&[other], get("milk")), value("new"));
         group.check();
@@ -421,7 +422,7 @@ fn two_lost_folders_are_too_many() {
     group.run(15_000);
     for node in 0..3 {
         let place = group.ask(node, get("milk"));
-        group.run(4000);
+        group.run(6000);
         assert!(!matches!(
             group.heard(place),
             Some(Reply::Answers(_)) | None
@@ -432,4 +433,163 @@ fn two_lost_folders_are_too_many() {
         .iter()
         .filter(|what| what.contains("empty folder too"));
     assert_eq!(said.count(), 1);
+}
+
+/// It has got back as much as another node has that missed the last writes, but not all. If it led the group
+/// now, or helped the other one to, these writes would be gone.
+#[test]
+fn a_lost_folder_does_not_lead_too_early() {
+    for seed in 0..60 {
+        let mut group = Group::new(3, seed);
+        group.small = true;
+        group.start_all();
+        for i in 0..5 {
+            group.insist(&[0], put("milk", &i.to_string()));
+        }
+        group.run(1000);
+        group.alone(2);
+        for i in 5..40 {
+            group.insist(&[0, 1], put("milk", &i.to_string()));
+        }
+        let old = group.member(2).unwrap().journal().last().index;
+        group.lose(1);
+        group.all_ways();
+        group.start(1);
+        group.run_until(|group| group.member(1).is_some_and(Member::is_sure));
+        // Node 2 still hears nothing of node 0.
+        group.set_way(0, 2, false);
+        group.run_until(|group| group.member(1).unwrap().journal().last().index >= old + 3);
+        group.stop(0, true);
+        for _ in 0..3 {
+            let place = group.ask(1, get("milk"));
+            group.run(5000);
+            if let Some(Reply::Answers(answers)) = group.heard(place) {
+                assert_eq!(*answers, value("39"));
+            }
+        }
+        group.check();
+    }
+}
+
+/// Something that it said before it lost its folder arrives when it is back already.
+#[test]
+fn a_late_message_from_before_the_folder_was_lost() {
+    for seed in 0..40 {
+        let mut group = working(3, seed);
+        let node = (group.leader().unwrap() + 1) % 3;
+        group.slow = 3000;
+        group.run(1000);
+        group.lose(node);
+        group.slow = 5;
+        group.start(node);
+        group.run_until(|group| group.member(node).is_some_and(Member::is_sure));
+        for i in 0..30 {
+            let place = group.ask(node, put("milk", &format!("{i}")));
+            group.run_until(|group| group.heard(place).is_some());
+            // It hears that this is settled, though nothing new comes after it.
+            group.run_until(|group| {
+                let journal = group.member(node).unwrap().journal();
+                journal.settled() == journal.last().index
+            });
+        }
+        group.check();
+    }
+}
+
+/// The leader loses its folder, and what it said as the leader still arrives when it is back.
+#[test]
+fn a_late_message_of_a_leader_that_lost_its_folder() {
+    for seed in 0..400 {
+        let mut group = Group::new(2, seed);
+        group.start_all();
+        group.run_until(|group| group.leader().is_some());
+        (group.slow, group.rough) = (600, true);
+        group.run(seed);
+        if let Some(leader) = group.leader() {
+            group.lose(leader);
+            group.start(leader);
+            group.run_until(|group| group.member(leader).is_some_and(Member::is_sure));
+            group.ask(1 - leader, put("milk", "2"));
+        }
+        group.check();
+    }
+}
+
+/// Each write to the disk takes long, for the leader or for all nodes.
+#[test]
+fn a_slow_disk_makes_no_retry() {
+    for (all, disk_time, clients) in [
+        (false, 900, 4),
+        (false, 1100, 4),
+        (false, 700, 20),
+        (false, 1300, 20),
+        (true, 300, 6),
+        (true, 700, 6),
+        (true, 700, 30),
+    ] {
+        let mut group = working(3, disk_time);
+        let leader = group.leader().unwrap();
+        for node in 0..3 {
+            if all || node == leader {
+                group.set_disk_time(node, disk_time);
+            }
+        }
+        let line = |k: usize, n: usize| match k % 2 {
+            0 => Op::Put(format!("k{k}").into(), format!("{k}.{n}").into()),
+            _ => Op::Get(b"milk".into()),
+        };
+        let start = group.history.all.len();
+        let longest = group.longest_wait(clients, 60_000, line);
+        // Some lines wait for seven writes, one after the other, if all disks are slow.
+        let limit = 2 * disk_time * if all { 7 } else { 3 };
+        assert!(longest < limit, "{all} {disk_time} {clients}: {longest}");
+        for asked in &group.history.all[start..] {
+            let heard = asked.heard.as_ref().map(|(_, reply)| reply);
+            assert!(matches!(heard, Some(Reply::Answers(_)) | None), "{asked:?}");
+        }
+        for node in 0..3 {
+            group.set_disk_time(node, 0);
+        }
+        group.check();
+    }
+}
+
+/// 50 clients with big values, and a network that carries 12 MB each second from every node. To be quick,
+/// everything here is a hundred times smaller.
+#[test]
+fn more_work_than_the_network_can_do_at_once() {
+    for kind in ["put", "get", "both"] {
+        let mut group = Group::new(3, 7);
+        group.limits = Some(Limits {
+            append: 5_200,
+            unsettled: 21_000,
+            big: 160,
+            forward: 10_400,
+        });
+        group.start_all();
+        group.insist(&[0], put("big", &"x".repeat(10_000)));
+        group.rate = Some(120);
+        let line = |k: usize, n: usize| match (kind, k % 2) {
+            ("get", _) | ("both", 0) => Op::Get(b"big".into()),
+            _ => Op::Put(
+                format!("k{k}").into(),
+                format!("{k}.{n}.{}", "y".repeat(10_000)).into(),
+            ),
+        };
+        let longest = group.longest_wait(50, 20_000, line);
+        assert!(longest < 9000, "{kind}: {longest}");
+        // Whoever has only a small line doesn't have to wait for all of that.
+        let small = |k: usize, n: usize| match k {
+            0 => Op::Put(b"small".into(), format!("small{n}").into()),
+            _ => line(k, n + 10_000),
+        };
+        let start = group.history.all.len();
+        group.longest_wait(50, 10_000, small);
+        let done = group.history.all[start..].iter().filter(|asked| {
+            matches!(&asked.ops[0], Op::Put(key, _) if key == b"small") && asked.heard.is_some()
+        });
+        assert!(done.count() > 10, "{kind}: a small line waits too long");
+        group.rate = None;
+        group.check();
+    }
 }

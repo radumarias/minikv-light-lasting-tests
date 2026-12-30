@@ -109,6 +109,7 @@ struct World {
     /// Something went wrong since the last start.
     hit: bool,
     steps: usize,
+    syncs: usize,
     clock: Time,
     small_file: u64,
 }
@@ -225,6 +226,11 @@ impl Sim {
 
     pub fn steps(&self) -> usize {
         self.0.borrow().steps
+    }
+
+    /// So often somebody waited for the disk.
+    pub fn syncs(&self) -> usize {
+        self.0.borrow().syncs
     }
 
     /// The power fails: of what wasn't synced, any sectors and any names may be there or not.
@@ -369,6 +375,7 @@ impl Folder for Sim {
 
     fn sync(&self) -> io::Result<()> {
         let mut w = self.0.borrow_mut();
+        w.syncs += 1;
         if let Step::Part(_) = w.step(false)? {
             return Err(io::Error::other("trouble syncing the folder"));
         }
@@ -446,6 +453,7 @@ impl DataFile for SimFile {
     /// the next sync says that all is well. That is how Linux does it.
     fn sync(&self) -> io::Result<()> {
         let mut w = self.0 .0.borrow_mut();
+        w.syncs += 1;
         let step = w.step(false)?;
         let stopped = w.stopped;
         let node = &mut w.nodes[self.1];

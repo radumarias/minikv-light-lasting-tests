@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use minikv::error::Error;
 use minikv::node::journal::{What, NAME};
-use minikv::node::member::{Member, Out};
+use minikv::node::member::{Limits, Member, Out};
 use minikv::node::message::{frame, Answer, Body, Message, Op, Reply, FRAME};
 
 use crate::{Dice, Sim, Trouble};
@@ -22,9 +22,18 @@ struct Node {
     clock_from: u64,
     clock_speed: u64,
     said: Vec<String>,
+    /// Each time it waits for the disk takes so long.
+    disk_time: u64,
+    /// It is at work with its disk: since when, until when, and what it says then.
+    busy: (u64, u64),
+    unsaid: Vec<(u64, Vec<Out>)>,
+    /// When its way to the network is free again.
+    way_free: u64,
 }
 
 struct Letter {
+    /// Until `at`, parts of it arrive.
+    from_time: u64,
     at: u64,
     from: usize,
     to: usize,
@@ -53,6 +62,8 @@ pub struct Group {
     letters: Vec<Letter>,
     /// Nothing goes from the first to the second.
     cut: Vec<Vec<bool>>,
+    /// The ways that work, from the first to the second, and which starts of the two they belong to.
+    ways: Vec<Vec<Option<(usize, usize)>>>,
     pub now: u64,
     dice: Dice,
     /// Who waits for which answer: node, start and number give the place in the history.
@@ -62,10 +73,13 @@ pub struct Group {
     settled: Vec<u64>,
     /// Letters can take up to so many milliseconds.
     pub slow: usize,
-    /// Now and then a letter gets lost, comes twice or takes much longer.
+    /// Now and then a connection breaks, or a letter comes twice or takes much longer.
     pub rough: bool,
     /// The nodes send as little as they can at once.
     pub small: bool,
+    pub limits: Option<Limits>,
+    /// How many bytes of big letters a node can send in a millisecond.
+    pub rate: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -115,6 +129,10 @@ impl Group {
             clock_from: dice.below(1_000_000) as u64 + 1,
             clock_speed: 980 + dice.below(41) as u64,
             said: Vec::new(),
+            disk_time: 0,
+            busy: (0, 0),
+            unsaid: Vec::new(),
+            way_free: 0,
         });
         let nodes: Vec<Node> = nodes.collect();
         let count = nodes.len();
@@ -123,6 +141,7 @@ impl Group {
             list: LIST[..count].join(","),
             letters: Vec::new(),
             cut: vec![vec![false; count]; count],
+            ways: vec![vec![None; count]; count],
             now: 0,
             dice,
             waiting: BTreeMap::new(),
@@ -131,6 +150,8 @@ impl Group {
             slow: 5,
             rough: false,
             small: false,
+            limits: None,
+            rate: None,
         }
     }
 
@@ -181,7 +202,15 @@ impl Group {
         match Member::open(disk, node, &self.list, seed, now) {
             Ok(mut member) => {
                 if self.small {
-                    member.append_bytes = 1;
+                    member.limits = Limits {
+                        append: 1,
+                        unsettled: 1,
+                        big: 0,
+                        forward: 1,
+                    };
+                }
+                if let Some(limits) = self.limits {
+                    member.limits = limits;
                 }
                 self.nodes[node].member = Some(member);
             }
@@ -206,6 +235,8 @@ impl Group {
     pub fn stop(&mut self, node: usize, power: bool) {
         let this = &mut self.nodes[node];
         this.member = None;
+        this.unsaid.clear();
+        this.busy = (0, 0);
         if power {
             this.disk.power_cut(&mut self.dice);
         } else {
@@ -238,6 +269,10 @@ impl Group {
         self.settled.clear();
     }
 
+    pub fn set_disk_time(&mut self, node: usize, milliseconds: u64) {
+        self.nodes[node].disk_time = milliseconds;
+    }
+
     /// What is on its way never arrives.
     pub fn drop_letters(&mut self) {
         self.letters.clear();
@@ -247,14 +282,27 @@ impl Group {
         for from in 0..self.len() {
             for to in 0..self.len() {
                 // A connection needs both directions.
-                let cut = self.cut[from][to] || self.cut[to][from];
-                let works = self.runs(to) && !cut;
-                if let Some(member) = &mut self.nodes[from].member {
-                    if from != to {
-                        member.link(to, works);
-                    }
+                let cut = self.cut[from][to] || self.cut[to][from] || from == to;
+                let works = self.runs(from) && self.runs(to) && !cut;
+                let new = works.then_some((self.nodes[from].starts, self.nodes[to].starts));
+                let old = std::mem::replace(&mut self.ways[from][to], new);
+                if old != new && old.is_some() {
+                    self.tell_broken(from, to);
+                }
+                if let (true, Some(member)) = (old != new && works, &mut self.nodes[from].member) {
+                    member.link(to, true);
                 }
             }
+        }
+    }
+
+    /// Both ends notice when a connection breaks.
+    fn tell_broken(&mut self, from: usize, to: usize) {
+        if let Some(member) = &mut self.nodes[from].member {
+            member.link(to, false);
+        }
+        if let Some(member) = &mut self.nodes[to].member {
+            member.lost_from(from);
         }
     }
 
@@ -262,6 +310,49 @@ impl Group {
     pub fn lose(&mut self, node: usize) {
         self.stop(node, true);
         self.nodes[node].disk = Sim::default();
+    }
+
+    /// Clients that each ask one line at a time, and go to the next node after a `retry`. `line` says what
+    /// a client asks, from its number and how often it has asked. The longest time that one of them had to
+    /// do without a real answer.
+    pub fn longest_wait(
+        &mut self,
+        clients: usize,
+        time: u64,
+        line: impl Fn(usize, usize) -> Op,
+    ) -> u64 {
+        struct Client {
+            node: usize,
+            asked: usize,
+            place: usize,
+            since: u64,
+        }
+        let mut longest = 0;
+        let new = |k| Client {
+            node: k % self.len(),
+            asked: 0,
+            place: usize::MAX,
+            since: self.now,
+        };
+        let mut clients: Vec<Client> = (0..clients).map(new).collect();
+        let end = self.now + time;
+        while self.now < end {
+            for (k, client) in clients.iter_mut().enumerate() {
+                if client.place != usize::MAX {
+                    match self.heard(client.place) {
+                        None => continue,
+                        Some(Reply::Answers(_)) => client.since = self.now,
+                        Some(_) => client.node = (client.node + 1) % self.len(),
+                    }
+                }
+                client.asked += 1;
+                client.place = self.ask(client.node, vec![line(k, client.asked)]);
+            }
+            self.run(1);
+            let waits = clients.iter().map(|client| self.now - client.since);
+            longest = longest.max(waits.max().unwrap_or(0));
+        }
+        longest
     }
 
     /// Runs until it is so, but not for ever.
@@ -325,36 +416,93 @@ impl Group {
             self.letters = later;
             there.sort_by_key(|letter| letter.at);
             for node in 0..self.len() {
-                let clock = self.clock(node);
-                let this = &mut self.nodes[node];
-                let Some(member) = &mut this.member else {
-                    continue;
-                };
-                let mine = there.iter().filter(|l| l.to == node);
-                let mine = mine.filter(|l| l.to_start == this.starts);
-                let mut done = Ok(());
-                for letter in mine {
-                    let (start, bytes) = letter.bytes.split_first_chunk::<FRAME>().unwrap();
-                    let (len, check) = frame(*start);
-                    assert_eq!(len, bytes.len());
-                    let message = Message::from_bytes(bytes, check).expect("its own bytes");
-                    done = done.and_then(|()| member.message(clock, message));
-                }
-                done = done
-                    .and_then(|()| member.tick(clock))
-                    .and_then(|()| member.round(clock));
-                // What it had to say before the trouble is right, but may still be inside.
-                let out = match done {
-                    Ok(()) => member.take_out(),
-                    Err(_) if self.dice.below(2) == 0 => member.take_out(),
-                    Err(_) => Vec::new(),
-                };
-                self.carry(node, out);
-                match done {
-                    Ok(()) => self.check_settled(node),
-                    Err(e) => self.died(node, e),
-                }
+                self.step(node, &there);
             }
+        }
+    }
+
+    /// One step of a node, with those of these letters that are for it.
+    fn step(&mut self, node: usize, there: &[Letter]) {
+        let (now, clock) = (self.now, self.clock(node));
+        let ready = self.nodes[node]
+            .unsaid
+            .iter()
+            .take_while(|(at, _)| *at <= now);
+        let ready = ready.count();
+        let ready: Vec<_> = self.nodes[node].unsaid.drain(..ready).collect();
+        for (_, out) in ready {
+            self.carry(node, out);
+        }
+        let starts = self.nodes[node].starts;
+        let mine = there
+            .iter()
+            .filter(|l| l.to == node && l.to_start == starts);
+        if now < self.nodes[node].busy.1 {
+            // They wait until it has time.
+            let at = self.nodes[node].busy.1;
+            self.letters.extend(mine.map(|l| Letter {
+                at,
+                bytes: l.bytes.clone(),
+                ..*l
+            }));
+            return;
+        }
+        // Also a part of a letter is a sign of life, and so is a node that is at work, for a while.
+        let busy = |n: usize| {
+            let (since, until) = self.nodes[n].busy;
+            now < until && now < since + 3000 && self.ways[n][node].is_some()
+        };
+        let mut heard: Vec<usize> = (0..self.len()).filter(|n| busy(*n)).collect();
+        let coming = self
+            .letters
+            .iter()
+            .filter(|l| l.to == node && l.to_start == starts);
+        heard.extend(coming.filter(|l| l.from_time <= now).map(|l| l.from));
+        let syncs = self.nodes[node].disk.syncs();
+        let Some(member) = &mut self.nodes[node].member else {
+            return;
+        };
+        let mut done = Ok(());
+        for letter in mine {
+            let (start, bytes) = letter.bytes.split_first_chunk::<FRAME>().unwrap();
+            let (len, check) = frame(*start);
+            assert_eq!(len, bytes.len());
+            let message = Message::from_bytes(bytes, check).expect("its own bytes");
+            done = done.and_then(|()| member.message(clock, message));
+        }
+        heard.into_iter().for_each(|from| member.heard(clock, from));
+        done = done
+            .and_then(|()| member.tick(clock))
+            .and_then(|()| member.round(clock));
+        if done.is_ok() {
+            // This is on its way before the rest is done.
+            let out = member.take_out();
+            self.say(node, syncs, out);
+            done = self.nodes[node].member.as_mut().unwrap().save(clock);
+        }
+        let member = self.nodes[node].member.as_mut().unwrap();
+        // What it had to say before the trouble is right, but may still be inside.
+        let out = match done {
+            Ok(()) => member.take_out(),
+            Err(_) if self.dice.below(2) == 0 => member.take_out(),
+            Err(_) => Vec::new(),
+        };
+        self.say(node, syncs, out);
+        let this = &mut self.nodes[node];
+        let busy = (this.disk.syncs() - syncs) as u64 * this.disk_time;
+        this.busy = (now, now + busy);
+        match done {
+            Ok(()) => self.check_settled(node),
+            Err(e) => self.died(node, e),
+        }
+    }
+
+    /// After as much work with the disk as since `syncs`.
+    fn say(&mut self, node: usize, syncs: usize, out: Vec<Out>) {
+        let this = &mut self.nodes[node];
+        match (this.disk.syncs() - syncs) as u64 * this.disk_time {
+            0 => self.carry(node, out),
+            time => this.unsaid.push((self.now + time, out)),
         }
     }
 
@@ -393,34 +541,47 @@ impl Group {
                         continue;
                     }
                     // What is on its way comes also when the way is cut or the sender died, sooner or
-                    // later, or never. Only what would do something twice comes once at most.
-                    let forward = matches!(message.body, Body::Forward { .. });
-                    let copies = match self.dice.below(50) {
-                        _ if !self.rough => 1,
-                        0 => 0,
-                        1 if !forward => 2,
-                        _ => 1,
-                    };
+                    // later. Only what would do something twice comes once at most.
+                    let once = matches!(message.body, Body::Forward { .. } | Body::Done { .. });
+                    let twice = self.rough && !once && self.dice.below(50) == 0;
+                    let copies = 1 + twice as usize;
                     for _ in 0..copies {
                         let mut time = self.dice.below(self.slow + 1);
                         if self.rough && self.dice.below(100) == 0 {
                             time += self.dice.below(4000);
                         }
+                        let bytes = message.to_bytes();
+                        let mut from_time = self.now + time as u64;
+                        let mut at = from_time;
+                        if let (Some(rate), true) = (self.rate, bytes.len() > 4096) {
+                            // The big ones go one after the other.
+                            let way_free = &mut self.nodes[from].way_free;
+                            from_time = from_time.max(*way_free);
+                            *way_free = from_time + bytes.len() as u64 / rate;
+                            at = *way_free;
+                        }
                         self.letters.push(Letter {
-                            at: self.now + time as u64,
+                            from_time,
+                            at,
                             from,
                             to,
                             to_start: self.nodes[to].starts,
-                            bytes: message.to_bytes(),
+                            bytes,
                         });
                     }
                 }
             }
         }
-        // Sometimes a connection breaks and takes everything with it.
-        if self.rough && self.dice.below(2000) == 0 {
-            let to = self.dice.below(self.len());
-            self.letters.retain(|l| (l.from, l.to) != (from, to));
+        // Sometimes a connection breaks. What was on it arrives or not.
+        let to = self.dice.below(self.len());
+        if self.rough && self.dice.below(300) == 0 && self.ways[from][to].is_some() {
+            let mut letters = std::mem::take(&mut self.letters);
+            letters.retain(|l| (l.from, l.to) != (from, to) || self.dice.below(2) == 0);
+            self.letters = letters;
+            self.tell_broken(from, to);
+            if let Some(member) = &mut self.nodes[from].member {
+                member.link(to, true);
+            }
         }
     }
 
@@ -509,7 +670,7 @@ impl Group {
         }
         self.insist(&[0], vec![Op::Get(b"a".to_vec())]);
         // Every line has its answer now, and nothing old is on its way.
-        self.run(8000);
+        self.run(12_000);
         assert!(
             self.waiting.is_empty(),
             "somebody waits for an answer for ever"

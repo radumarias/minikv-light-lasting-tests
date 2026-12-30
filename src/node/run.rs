@@ -3,7 +3,8 @@
 //! The first thread of the program has the [`Member`] and the disk to itself. The others only bring it
 //! what comes in and carry away what goes out, and it never waits for any of them:
 //!
-//! * one for each other node, which connects to it and sends what waits for it,
+//! * two for each other node, which connect to it and send what waits for it: one for what is big and one
+//!   for the rest, which so never has to wait behind something big,
 //! * two for each connection that somebody opened to us, one that reads and one that writes.
 //!
 //! What a node says to another one goes over the connection that it opened itself. The other one sends a
@@ -13,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
@@ -22,9 +23,9 @@ use std::time::{Duration, Instant};
 use crate::crc;
 use crate::error::{Doing, Error, Result};
 use crate::folder::{Folder, RealFolder};
-use crate::node::client::{add_answer, Lines, Unread, Work, RETRY};
+use crate::node::client::{self, add_answer, answer_len, Lines, Unread, RETRY};
 use crate::node::journal;
-use crate::node::member::{Clock, Member, Out, LONGEST};
+use crate::node::member::{Clock, Member, Out};
 use crate::node::message::{frame, Body, Message, Op, Reply, FRAME, MAX_MESSAGE};
 
 const MAX_NODES: usize = 7;
@@ -47,8 +48,12 @@ const DOTS: Duration = Duration::from_millis(300);
 const WORTH_SAYING: Duration = Duration::from_secs(3);
 /// The same message comes again after this time at the earliest.
 const SAID: Duration = Duration::from_secs(60);
-/// What waits for another node. More than this is lost, and the member sends it again.
-const MAX_WAITING: usize = 64 << 20;
+/// A message with more bytes than this is big.
+const BIG: usize = 4 << 10;
+/// Between two steps of the member, this much time says that its disk hangs. Then a client gets its
+/// `retry`, and a bit earlier the member already leaves alone what it hasn't begun.
+const HANGS: Clock = 4000;
+const HANGS_FOR_SURE: Clock = 4500;
 
 /// How a connection of another node starts. No line of a client starts like this.
 const NODE: &[u8] = b"\0minikv node 1\n";
@@ -106,7 +111,17 @@ enum Event {
         since: Clock,
         reply: Sender<Reply>,
     },
-    Link(usize, bool),
+    /// A way to another node works now, or it doesn't any more.
+    Link(usize, Way, bool),
+    /// The same for a way from another node.
+    LostFrom(usize),
+}
+
+/// Two connections go to each other node.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Small,
+    Big,
 }
 
 impl Event {
@@ -129,8 +144,11 @@ struct Net {
     start: Instant,
     /// When something came from each node the last time.
     heard: Vec<AtomicU64>,
-    /// Since when the member is at work, mostly with its disk. 0 if it waits for something to do.
+    /// Since when the member is at its present step, mostly with its disk. 0 if it waits for something
+    /// to do.
     busy_since: AtomicU64,
+    /// All bytes that clients didn't read yet.
+    unread: Arc<AtomicUsize>,
     clients: Mutex<BTreeMap<u64, Arc<Client>>>,
     said: Mutex<HashMap<String, Instant>>,
 }
@@ -226,6 +244,7 @@ pub fn run(dir: &OsStr, nodes: Nodes) -> Result<u8> {
         start: Instant::now(),
         heard: nodes.addresses.iter().map(|_| AtomicU64::new(0)).collect(),
         busy_since: AtomicU64::new(0),
+        unread: Arc::default(),
         clients: Mutex::default(),
         said: Mutex::default(),
         nodes,
@@ -240,64 +259,114 @@ pub fn run(dir: &OsStr, nodes: Nodes) -> Result<u8> {
         let (net, events) = (net.clone(), events.clone());
         start_thread(move || accept(&net, &listener, &events)).doing(STARTING)?;
     }
-    let mut boxes = Vec::new();
+    let mut outboxes = Vec::new();
     for node in 0..net.nodes.addresses.len() {
-        let outbox = Arc::new(Outbox::default());
-        boxes.push(outbox.clone());
-        if node != net.nodes.me {
-            let (net, events) = (net.clone(), events.clone());
-            start_thread(move || connect(&net, node, &outbox, &events)).doing(STARTING)?;
+        let mut both = Vec::new();
+        for way in [Way::Small, Way::Big] {
+            let outbox = Arc::new(Outbox::default());
+            both.push(outbox.clone());
+            if node != net.nodes.me {
+                let (net, events) = (net.clone(), events.clone());
+                start_thread(move || connect(&net, node, way, &outbox, &events)).doing(STARTING)?;
+            }
         }
+        outboxes.push(both);
     }
-    work(&net, &mut member, &incoming, &boxes)
+    let mut work = Work {
+        net: &net,
+        ways: vec![[false; 2]; outboxes.len()],
+        outboxes,
+        asks: HashMap::new(),
+        next: 0,
+    };
+    work.go_on(&mut member, &incoming)
 }
 
-/// Lets the member do its work, for ever.
-fn work(
-    net: &Net,
-    member: &mut Member<RealFolder>,
-    incoming: &Receiver<Event>,
-    boxes: &[Arc<Outbox>],
-) -> Result<u8> {
-    let mut asks: HashMap<u64, Sender<Reply>> = HashMap::new();
-    let mut next = 0;
-    loop {
-        net.busy_since.store(0, Relaxed);
-        let mut event = match incoming.recv_timeout(Duration::from_millis(20)) {
-            Ok(event) => Some(event),
-            Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => unreachable!("we keep a sender ourselves"),
-        };
-        net.busy_since.store(net.now(), Relaxed);
-        let (mut events, mut bytes) = (0, 0);
-        while let Some(this) = event.take() {
-            events += 1;
-            bytes += this.bytes();
-            match this {
-                Event::Message(message) => member.message(net.now(), message)?,
-                Event::Link(node, works) => member.link(node, works),
-                Event::Ask { ops, since, reply } => {
-                    next += 1;
-                    asks.insert(next, reply);
-                    member.ask(next, ops, since);
+/// What the first thread does.
+struct Work<'n> {
+    net: &'n Net,
+    /// For each node, the small way and the big one.
+    outboxes: Vec<Vec<Arc<Outbox>>>,
+    ways: Vec<[bool; 2]>,
+    asks: HashMap<u64, Sender<Reply>>,
+    next: u64,
+}
+
+impl Work<'_> {
+    /// Lets the member do its work, for ever.
+    fn go_on(&mut self, member: &mut Member<RealFolder>, incoming: &Receiver<Event>) -> Result<u8> {
+        let net = self.net;
+        loop {
+            net.busy_since.store(0, Relaxed);
+            let mut event = match incoming.recv_timeout(Duration::from_millis(20)) {
+                Ok(event) => Some(event),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => unreachable!("we keep a sender ourselves"),
+            };
+            net.busy_since.store(net.now(), Relaxed);
+            let (mut events, mut bytes) = (0, 0);
+            while let Some(this) = event.take() {
+                events += 1;
+                bytes += this.bytes();
+                self.take(member, this)?;
+                self.done(member);
+                if events < ROUND_EVENTS && bytes < ROUND_BYTES {
+                    event = incoming.try_recv().ok();
                 }
             }
-            if events < ROUND_EVENTS && bytes < ROUND_BYTES {
-                event = incoming.try_recv().ok();
+            for (node, heard) in net.heard.iter().enumerate() {
+                member.heard(heard.load(Relaxed), node);
+            }
+            member.tick(net.now())?;
+            self.done(member);
+            member.round(net.now())?;
+            self.done(member);
+            member.save(net.now())?;
+            self.done(member);
+        }
+    }
+
+    fn take(&mut self, member: &mut Member<RealFolder>, event: Event) -> Result<()> {
+        match event {
+            Event::Message(message) => member.message(self.net.now(), message)?,
+            Event::Link(node, way, works) => {
+                let ways = &mut self.ways[node];
+                ways[way as usize] = works;
+                member.link(node, *ways == [true; 2]);
+            }
+            Event::LostFrom(node) => member.lost_from(node),
+            Event::Ask { ops, since, reply } => {
+                self.next += 1;
+                self.asks.insert(self.next, reply);
+                member.ask(self.next, ops, since);
             }
         }
-        for (node, heard) in net.heard.iter().enumerate() {
-            member.heard(heard.load(Relaxed), node);
+        Ok(())
+    }
+
+    /// After each step: carries away what the member has to say.
+    fn done(&mut self, member: &mut Member<RealFolder>) {
+        let now = self.net.now();
+        let since = self.net.busy_since.swap(now, Relaxed);
+        if now >= since + HANGS {
+            member.too_late_for(now);
         }
-        member.tick(net.now())?;
-        member.round(net.now())?;
         for out in member.take_out() {
             match out {
-                Out::Send(node, message) => boxes[node].put(message),
-                Out::Say(what) => net.say(&what),
+                Out::Send(node, message) => {
+                    let is_beat = matches!(message.body, Body::Beat { .. });
+                    let bytes = message.to_bytes();
+                    let way = if bytes.len() > BIG {
+                        Way::Big
+                    } else {
+                        Way::Small
+                    };
+                    self.outboxes[node][way as usize].put(bytes, is_beat);
+                }
+                Out::Say(what) => self.net.say(&what),
                 Out::Answer(number, reply) => {
                     // The client may be gone.
-                    let _ = asks.remove(&number).map(|to| to.send(reply));
+                    let _ = self.asks.remove(&number).map(|to| to.send(reply));
                 }
             }
         }
@@ -319,28 +388,20 @@ struct Waiting {
     broken: bool,
     messages: VecDeque<Vec<u8>>,
     last_is_beat: bool,
-    bytes: usize,
 }
 
 impl Outbox {
-    fn put(&self, message: Message) {
-        if !lock(&self.waiting).open {
-            return;
-        }
-        let is_beat = matches!(message.body, Body::Beat { .. });
-        let message = message.to_bytes();
+    /// The member never has much on its way, so nothing gets thrown away as long as the way works.
+    fn put(&self, message: Vec<u8>, is_beat: bool) {
         let mut waiting = lock(&self.waiting);
-        if !waiting.open || waiting.bytes >= MAX_WAITING {
+        if !waiting.open {
             return;
         }
         // The newer beat says all that the older one did.
         if is_beat && waiting.last_is_beat {
-            if let Some(older) = waiting.messages.pop_back() {
-                waiting.bytes -= older.len();
-            }
+            waiting.messages.pop_back();
         }
         waiting.last_is_beat = is_beat;
-        waiting.bytes += message.len();
         waiting.messages.push_back(message);
         self.changed.notify_all();
     }
@@ -370,7 +431,6 @@ impl Outbox {
         }
         let message = waiting.messages.pop_front();
         waiting.last_is_beat &= !waiting.messages.is_empty();
-        waiting.bytes -= message.as_ref().map_or(0, Vec::len);
         Some(message.unwrap_or_else(idle))
     }
 }
@@ -408,7 +468,7 @@ fn read_framed(from: &mut impl BufRead, came: &mut dyn FnMut(usize)) -> io::Resu
 }
 
 /// Keeps a connection to another node, and sends what waits for it.
-fn connect(net: &Net, node: usize, outbox: &Outbox, events: &Sender<Event>) {
+fn connect(net: &Net, node: usize, way: Way, outbox: &Outbox, events: &Sender<Event>) {
     let name = net.nodes.name(node);
     let mut away_since = Instant::now();
     let mut said = false;
@@ -419,14 +479,15 @@ fn connect(net: &Net, node: usize, outbox: &Outbox, events: &Sender<Event>) {
                     net.say(&format!("{name} is there"));
                 }
                 outbox.set_open(true);
-                let _ = events.send(Event::Link(node, true));
+                let _ = events.send(Event::Link(node, way, true));
                 send_messages(net, &stream, outbox);
                 outbox.set_open(false);
-                let _ = events.send(Event::Link(node, false));
+                let _ = events.send(Event::Link(node, way, false));
                 away_since = Instant::now();
             }
             Err(e) => {
-                if away_since.elapsed() >= WORTH_SAYING && !said {
+                // Once is enough for both ways.
+                if away_since.elapsed() >= WORTH_SAYING && !said && way == Way::Small {
                     said = true;
                     net.say(&format!("{name} can't be reached: {e}"));
                 }
@@ -519,7 +580,7 @@ fn accept(net: &Arc<Net>, listener: &TcpListener, events: &Sender<Event>) {
         };
         let client = Arc::new(Client {
             stream,
-            unread: Unread::default(),
+            unread: Unread::new(net.unread.clone()),
             silent_since: AtomicU64::new(net.exactly_now()),
             is_node: AtomicBool::new(false),
         });
@@ -606,32 +667,35 @@ fn serve_client(
     let mut buf = vec![0; 64 << 10];
     loop {
         while let Some(work) = lines.work() {
-            let mut answers = Vec::new();
             match work {
-                Work::Wrong(why) => {
-                    answers.extend_from_slice(format!("error: {why}\n").as_bytes());
+                client::Work::Wrong(why) => {
+                    if !client.unread.wait_for_room() {
+                        return Ok(());
+                    }
+                    client.unread.add(format!("error: {why}\n").into());
                 }
-                Work::Ops(mut ops) => {
+                client::Work::Ops(mut ops) => {
                     while !ops.is_empty() {
+                        if !client.unread.wait_for_room() {
+                            return Ok(());
+                        }
+                        let mut answers = Vec::new();
                         let done = match ask(net, ops.clone(), events) {
                             Reply::Answers(done) => {
+                                // At once as big as it gets, because it can be there for long.
+                                answers.reserve_exact(done.iter().map(answer_len).sum());
                                 done.iter().for_each(|one| add_answer(&mut answers, one));
                                 done.len().clamp(1, ops.len())
                             }
-                            Reply::Unknown | Reply::Refused => {
+                            _ => {
                                 ops.iter().for_each(|_| answers.extend_from_slice(RETRY));
                                 ops.len()
                             }
                         };
                         ops.drain(..done);
-                        if !ops.is_empty() && !client.unread.add(std::mem::take(&mut answers)) {
-                            return Ok(());
-                        }
+                        client.unread.add(answers);
                     }
                 }
-            }
-            if !client.unread.add(answers) {
-                return Ok(());
             }
         }
         client.silent_since.store(net.exactly_now(), Relaxed);
@@ -647,17 +711,24 @@ fn serve_client(
     }
 }
 
-/// Waits until the member has an answer. If its disk hangs, it may have none for a long time, but it
-/// knows how old a question is and leaves this one alone then.
+/// Waits until the member has an answer. If its disk hangs, it may have none for a long time. Then nobody
+/// waits for it any more, and it leaves this question alone when it goes on.
 fn ask(net: &Net, ops: Vec<Op>, events: &Sender<Event>) -> Reply {
     let (reply, answer) = mpsc::channel();
     let since = net.now();
-    let asked = events.send(Event::Ask { ops, since, reply });
-    match asked {
-        Ok(()) => answer
-            .recv_timeout(Duration::from_millis(LONGEST + 500))
-            .unwrap_or(Reply::Unknown),
-        Err(_) => Reply::Refused,
+    if events.send(Event::Ask { ops, since, reply }).is_err() {
+        return Reply::Refused;
+    }
+    loop {
+        match answer.recv_timeout(Duration::from_millis(200)) {
+            Ok(reply) => return reply,
+            Err(RecvTimeoutError::Disconnected) => return Reply::Unknown,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        let busy_since = net.busy_since.load(Relaxed);
+        if busy_since > 0 && net.now() >= busy_since + HANGS_FOR_SURE {
+            return Reply::Unknown;
+        }
     }
 }
 
@@ -684,9 +755,21 @@ fn serve_node(net: &Net, mut stream: &TcpStream, events: &Sender<Event>) -> io::
     if answer != WELCOME {
         return Ok(());
     }
+    let done = take_messages(net, from, stream, &mut reader, events);
+    let _ = events.send(Event::LostFrom(from));
+    done
+}
+
+fn take_messages(
+    net: &Net,
+    from: usize,
+    mut stream: &TcpStream,
+    reader: &mut impl BufRead,
+    events: &Sender<Event>,
+) -> io::Result<()> {
     let mut dot = Instant::now();
     loop {
-        let (bytes, check) = read_framed(&mut reader, &mut |len| {
+        let (bytes, check) = read_framed(reader, &mut |len| {
             if len > 0 {
                 net.heard[from].store(net.now(), Relaxed);
             }

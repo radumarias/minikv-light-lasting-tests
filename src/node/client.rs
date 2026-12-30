@@ -1,7 +1,8 @@
 //! The lines that a client sends to a node, and the answers.
 
 use std::collections::VecDeque;
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use crate::cli::{self, Line, MAX_LINE};
 use crate::node::message::{Answer, Op};
@@ -124,12 +125,22 @@ pub fn add_answer(to: &mut Vec<u8>, answer: &Answer) {
     }
 }
 
+/// So many bytes at most are added for it.
+pub fn answer_len(answer: &Answer) -> usize {
+    match answer {
+        Answer::Value(value) => b"value \n".len() + value.len(),
+        Answer::Ok(_) => b"ok \n".len() + 20,
+        Answer::Missing => b"none\n".len(),
+    }
+}
+
 /// Answers that a client didn't read yet. It may send many lines before it reads the first answer, so
 /// they wait here, and only a really big heap of them makes its next lines wait too.
-#[derive(Default)]
 pub struct Unread {
     heap: Mutex<Heap>,
     changed: Condvar,
+    /// How much it is for all clients together.
+    all: Arc<AtomicUsize>,
 }
 
 #[derive(Default)]
@@ -143,24 +154,48 @@ struct Heap {
 }
 
 const MAX_UNREAD: usize = 4 << 20;
+/// With more than this for all clients together, a client gets its next answers only when it has read the
+/// ones before.
+const MAX_UNREAD_OF_ALL: usize = 64 << 20;
+
+impl Drop for Unread {
+    fn drop(&mut self) {
+        let left = self.heap().bytes;
+        self.all.fetch_sub(left, Relaxed);
+    }
+}
 
 impl Unread {
+    pub fn new(all: Arc<AtomicUsize>) -> Unread {
+        Unread {
+            heap: Mutex::default(),
+            changed: Condvar::new(),
+            all,
+        }
+    }
+
     fn heap(&self) -> MutexGuard<'_, Heap> {
         self.heap.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Waits while there are too many. No if the client is gone.
-    pub fn add(&self, answers: Vec<u8>) -> bool {
-        let full = |heap: &mut Heap| heap.bytes >= MAX_UNREAD && !heap.gone;
+    /// Waits while there are too many. No if the client is gone. This comes before the next lines are
+    /// done, because their answers are in memory from then on.
+    pub fn wait_for_room(&self) -> bool {
+        let full = |heap: &mut Heap| {
+            let much = self.all.load(Relaxed) >= MAX_UNREAD_OF_ALL;
+            let most = if much { 1 } else { MAX_UNREAD };
+            heap.bytes >= most && !heap.gone
+        };
         let heap = self.changed.wait_while(self.heap(), full);
-        let mut heap = heap.unwrap_or_else(|e| e.into_inner());
-        if heap.gone {
-            return false;
-        }
+        !heap.unwrap_or_else(|e| e.into_inner()).gone
+    }
+
+    pub fn add(&self, answers: Vec<u8>) {
+        let mut heap = self.heap();
         heap.bytes += answers.len();
+        self.all.fetch_add(answers.len(), Relaxed);
         heap.parts.push_back(answers);
         self.changed.notify_all();
-        true
     }
 
     pub fn end(&self) {
@@ -190,6 +225,7 @@ impl Unread {
             let sent = send(&part);
             let mut heap = self.heap();
             heap.bytes -= part.len();
+            self.all.fetch_sub(part.len(), Relaxed);
             heap.gone |= !sent;
             self.changed.notify_all();
             if !sent {

@@ -443,6 +443,33 @@ fn bad_clients_hold_nobody_up() {
 }
 
 /// More clients than a node keeps: the new ones are served, and the ones that say something too.
+/// Answers that nobody reads must not fill the memory.
+#[test]
+fn clients_that_read_nothing_cost_little() {
+    let group = started(1);
+    group.insist(&[0], &format!("put big {}", "x".repeat(1_000_000)));
+    let mut silent: Vec<Client> = (0..80).map(|_| group.connect(0).unwrap()).collect();
+    for client in &mut silent {
+        client.send("get big\n".repeat(40).as_bytes());
+    }
+    sleep(Duration::from_secs(2));
+    let status = format!("/proc/{}/status", group.running[0].as_ref().unwrap().id());
+    let status = fs::read_to_string(status).unwrap();
+    let used = status.lines().find_map(|line| line.strip_prefix("VmRSS:"));
+    let used: usize = used
+        .unwrap()
+        .trim()
+        .trim_end_matches(" kB")
+        .parse()
+        .unwrap();
+    assert!(used < 400_000, "{used} kB");
+    // The others don't notice, and whoever reads at last gets everything.
+    assert_eq!(group.insist(&[0], "get a"), "none");
+    for _ in 0..40 {
+        assert_eq!(silent[7].hear().unwrap().len(), 1_000_006);
+    }
+}
+
 #[test]
 fn very_many_clients() {
     let group = started(1);

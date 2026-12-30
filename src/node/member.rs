@@ -14,6 +14,17 @@
 //! The leader answers it after it has asked the others once more whether it still is the leader, and more
 //! than half said yes. So it can't be one that was replaced meanwhile and doesn't know the newest writes.
 //!
+//! Another node that passed the `get` on hears only how far the list was settled then. As soon as its own
+//! list is settled that far, it answers from its own disk. So big values don't go over the network for
+//! every `get`. If that takes too long, because it was away, it says `retry`.
+//!
+//! # When there is more to do than can be done
+//!
+//! A `retry` in such a moment would only make more work, because the client asks again. So a line waits as
+//! long as there is a leader that gets on. The leader puts only so much into its list at once, and takes
+//! the rest in turns, small lines first. New entries go to the others before the leader writes them to its
+//! own disk, so both happen at the same time. More than half of the nodes can be without the leader.
+//!
 //! # No write comes late
 //!
 //! A write that got `retry` may happen, but not after a later one: otherwise an old value could come back
@@ -40,7 +51,7 @@ use std::collections::{BTreeMap, VecDeque};
 use crate::error::{Error, Result};
 use crate::folder::Folder;
 use crate::node::journal::{Entry, Journal, Pos, Promise, Update, Vote, What, Who};
-use crate::node::message::{Answer, Body, Message, Op, Reply};
+use crate::node::message::{Answer, Body, Message, Op, Reply, Sent};
 
 /// Milliseconds since some moment. It never goes back.
 pub type Clock = u64;
@@ -57,13 +68,16 @@ const ALONE: Clock = 2500;
 const HOLD: Clock = 1500;
 /// The leader takes what another node passes on only for this long. Whoever passed it on waits a bit
 /// longer, in case the two clocks don't run at the same speed.
-const FORWARD: Clock = 1000;
-const FORWARD_IS_OVER: Clock = 1250;
-/// When the leader has a write and it still isn't settled after so long, the answer is `retry`.
-const WRITE: Clock = 3000;
-const FORWARDED_WRITE: Clock = 3500;
-/// No line waits longer for its answer than this.
-pub const LONGEST: Clock = 6000;
+const FORWARD: Clock = 3500;
+const FORWARD_IS_OVER: Clock = 4300;
+/// A write that the leader has, but that isn't settled after so long, gets `retry`, if nothing else was
+/// settled either for a while.
+const WRITE: Clock = 7000;
+const STANDSTILL: Clock = 3000;
+/// No line waits longer than this, whatever goes on.
+pub const LONGEST: Clock = 30_000;
+/// If entries that were sent to another node got no answer for so long, they are lost.
+const LOST: Clock = 5000;
 const HELLO: Clock = 300;
 /// A new node waits so long for an answer of all the others, once it has enough of them.
 const ALL: Clock = 4000;
@@ -72,7 +86,26 @@ const SAVE: Clock = 1000;
 /// Without a leader for so long, it is worth a message.
 const SILENCE: Clock = 5000;
 /// About so many bytes of values are read for one answer.
-const ANSWER_BYTES: usize = 1 << 20;
+const ANSWER_BYTES: usize = 512 << 10;
+/// About how much is done at once. (The tests set all of it lower.)
+#[derive(Clone, Copy)]
+pub struct Limits {
+    /// So many bytes are sent to another node at once.
+    pub append: usize,
+    /// So many are in the leader's list that aren't settled yet.
+    pub unsettled: usize,
+    /// Lines with more bytes than this wait for their turn.
+    pub big: usize,
+    /// So many bytes of big lines are passed on to the leader at once.
+    pub forward: usize,
+}
+
+const LIMITS: Limits = Limits {
+    append: 512 << 10,
+    unsettled: 2 << 20,
+    big: 16 << 10,
+    forward: 1 << 20,
+};
 
 #[derive(Debug)]
 pub enum Out {
@@ -95,13 +128,22 @@ struct Ask {
     asker: Asker,
     ops: Vec<Op>,
     since: Clock,
+    /// Too late after this, by our clock.
+    until: Clock,
+}
+
+impl Ask {
+    fn bytes(&self) -> usize {
+        self.ops.iter().map(Op::bytes).sum()
+    }
 }
 
 struct Forwarded {
     ask: Ask,
     sent: Clock,
     to: usize,
-    term: u64,
+    /// There may be no answer any more: the leader is another one, or the way was broken.
+    gone: bool,
 }
 
 struct Welcomed {
@@ -126,10 +168,18 @@ struct Lead {
     beat_at: Clock,
     beat_now: bool,
     others: Vec<Other>,
-    /// Not in the list yet.
-    staged: Vec<Ask>,
+    /// Not in the list yet: small ones, and the big ones of each node.
+    small: VecDeque<Ask>,
+    big: Vec<VecDeque<Ask>>,
+    turn: usize,
+    /// In the list, but not on the disk yet.
+    unsaved: Vec<Entry>,
     /// In the list, but not settled.
     writes: VecDeque<Unsettled>,
+    unsettled_bytes: usize,
+    /// The last time that something was settled, or that there was nothing to settle.
+    got_on: Clock,
+
     /// Each one waits for the answers to a beat.
     reads: Vec<(u64, Ask)>,
 }
@@ -139,6 +189,7 @@ struct Unsettled {
     since: Clock,
     first: u64,
     last: u64,
+    bytes: usize,
 }
 
 /// What a leader knows of another node.
@@ -148,12 +199,16 @@ struct Other {
     same: u64,
     /// The next entry to send.
     next: u64,
-    /// Entries are on their way, sent at this beat.
-    sent: Option<u64>,
+    /// Entries are on their way since then.
+    sent: Option<Clock>,
     /// It doesn't know that its list is like ours, so it has to hear that even if there is nothing new.
     doubts: bool,
+    /// The number of the beat when it answered the last time to entries.
+    answered: u64,
     beat: u64,
     heard: Clock,
+    /// It didn't have what it had passed on.
+    whole: bool,
 }
 
 pub struct Member<F: Folder> {
@@ -167,6 +222,9 @@ pub struct Member<F: Folder> {
     role: Role,
     leader: Option<usize>,
     leader_heard: Clock,
+    /// The connection didn't break since the leader said the last time that it is the leader. So whatever
+    /// comes on it is from the same program.
+    leader_is_same: bool,
     /// What the leader's clock said, and when we heard it.
     leader_clock: Option<(Clock, Clock)>,
     /// Our list is like the leader's up to here.
@@ -174,8 +232,13 @@ pub struct Member<F: Folder> {
     /// When this node loses its patience.
     patience: Clock,
     ticked: Clock,
+    /// The last write to the disk, or the highest number if it was in this round.
     saved: Clock,
+    /// If there is no other write until then, what is settled gets one of its own.
+    next_save: Clock,
     links: Vec<bool>,
+    /// The last id of each node, and whether it said that it takes part.
+    seen: Vec<(u64, bool)>,
     /// Before this node is sure:
     welcomes: Vec<Option<Welcomed>>,
     hello_at: Clock,
@@ -186,13 +249,18 @@ pub struct Member<F: Folder> {
     /// Lines that nobody took yet.
     held: VecDeque<Ask>,
     forwarded: BTreeMap<u64, Forwarded>,
+    /// `get`s that can be answered here when the list is settled up to this entry.
+    reads: Vec<(u64, Ask)>,
+    /// The last time that there was a leader to take a line.
+    had_leader: Clock,
+    /// Whoever asked before this doesn't wait any more.
+    not_before: Clock,
     next_number: u64,
     works_since: Clock,
     said_silence: bool,
     said_group: bool,
     out: Vec<Out>,
-    /// About so many bytes are sent to another node at once. (The tests set it lower.)
-    pub append_bytes: usize,
+    pub limits: Limits,
 }
 
 fn next_random(state: &mut u64) -> u64 {
@@ -242,12 +310,15 @@ impl<F: Folder> Member<F> {
             role: Role::Follower,
             leader: None,
             leader_heard: 0,
+            leader_is_same: false,
             leader_clock: None,
             same: 0,
             patience: 0,
             ticked: now,
             saved: now,
+            next_save: now + SAVE,
             links: vec![false; nodes],
+            seen: vec![(0, true); nodes],
             welcomes: (0..nodes).map(|_| None).collect(),
             hello_at: now,
             enough_since: None,
@@ -255,12 +326,15 @@ impl<F: Folder> Member<F> {
             stuck_since: None,
             held: VecDeque::new(),
             forwarded: BTreeMap::new(),
+            reads: Vec::new(),
+            had_leader: 0,
+            not_before: 0,
             next_number,
             works_since: now,
             said_silence: false,
             said_group: false,
             out: Vec::new(),
-            append_bytes: 512 << 10,
+            limits: LIMITS,
         };
         member.be_patient(now);
         Ok(member)
@@ -342,32 +416,69 @@ impl<F: Folder> Member<F> {
             entries,
         })?;
         self.who_is_news = false;
+        // Unless it took longer, which only the next tick knows.
+        self.saved = Clock::MAX;
         Ok(())
     }
 
     /// Something came from this node, even if it isn't a whole message yet.
     pub fn heard(&mut self, now: Clock, node: usize) {
-        if self.leader == Some(node) && self.leader_heard < now {
+        if self.leader == Some(node) && self.leader_is_same && self.leader_heard < now {
             self.leader_heard = now;
             self.be_patient(now);
         }
+        if let Role::Leader(lead) = &mut self.role {
+            lead.others[node].heard = lead.others[node].heard.max(now);
+        }
     }
 
-    /// The way to another node works now, or it doesn't any more.
+    /// The way to another node works now, or it doesn't any more. What was on it may be lost.
     pub fn link(&mut self, node: usize, works: bool) {
         self.links[node] = works;
         if let Role::Leader(lead) = &mut self.role {
             lead.others[node].sent = None;
         }
+        if !works {
+            self.lost_from(node);
+        }
+    }
+
+    /// What another node said last may be lost.
+    pub fn lost_from(&mut self, node: usize) {
+        for forwarded in self.forwarded.values_mut() {
+            forwarded.gone |= forwarded.to == node;
+        }
+        if self.leader == Some(node) {
+            self.leader_is_same = false;
+        }
     }
 
     /// A client of this node wants this, since `since`: only writes, or only `get`s.
     pub fn ask(&mut self, number: u64, ops: Vec<Op>, since: Clock) {
-        self.held.push_back(Ask {
+        let ask = Ask {
             asker: Asker::Here(number),
             ops,
             since,
-        });
+            until: since + LONGEST,
+        };
+        match since < self.not_before {
+            true => self.answer(ask.asker, Reply::Refused),
+            false => self.held.push_back(ask),
+        }
+    }
+
+    /// This program was held up for so long that nobody waits any more for what was asked before `time`.
+    /// What isn't in the list yet must not get there now.
+    pub fn too_late_for(&mut self, time: Clock) {
+        self.not_before = time;
+        let mut asks = std::mem::take(&mut self.held);
+        if let Role::Leader(lead) = &mut self.role {
+            asks.append(&mut lead.small);
+            lead.big.iter_mut().for_each(|big| asks.append(big));
+        }
+        for ask in asks {
+            self.answer(ask.asker, Reply::Refused);
+        }
     }
 
     fn answer(&mut self, asker: Asker, reply: Reply) {
@@ -380,7 +491,7 @@ impl<F: Folder> Member<F> {
     /// This was not done. It can still be done by somebody else.
     fn give_back(&mut self, ask: Ask) {
         match ask.asker {
-            Asker::Here(_) => self.held.push_back(ask),
+            Asker::Here(_) => self.held.push_front(ask),
             asker => self.answer(asker, Reply::Refused),
         }
     }
@@ -408,6 +519,22 @@ impl<F: Folder> Member<F> {
                 )));
             }
             return Ok(());
+        }
+        let (old_id, was_sure) = std::mem::replace(&mut self.seen[from], (id, sure));
+        if old_id != id && self.leader == Some(from) {
+            self.leader_is_same = false;
+        }
+        if let Role::Leader(lead) = &mut self.role {
+            let other = &mut lead.others[from];
+            if old_id != id && old_id != 0 {
+                // It has lost its folder, and with it all that we know of its list. Or this is a late
+                // message from the time before.
+                other.same = 0;
+            }
+            if sure && (!was_sure || old_id != id) {
+                other.sent = None;
+                other.doubts = true;
+            }
         }
         for (node, heard) in known.iter().enumerate() {
             let heard = if node == from { id } else { *heard };
@@ -465,9 +592,14 @@ impl<F: Folder> Member<F> {
                 settled,
                 entries,
             } => {
-                let (yes, index) = match self.obey(now, from, term)? {
-                    true => self.append(before, settled, &entries)?,
-                    false => (false, 0),
+                let mut whole = false;
+                let (yes, index) = if !self.obey(now, from, term)? {
+                    (false, 0)
+                } else if let Some(entries) = self.find_mine(from, entries) {
+                    self.append(before, settled, &entries)?
+                } else {
+                    whole = true;
+                    (false, before.index)
                 };
                 let term = self.term();
                 self.send(
@@ -476,6 +608,7 @@ impl<F: Folder> Member<F> {
                         term,
                         beat,
                         yes,
+                        whole,
                         index,
                     },
                 );
@@ -501,9 +634,14 @@ impl<F: Folder> Member<F> {
                 term,
                 beat,
                 yes,
+                whole,
                 index,
             } => {
                 let last = self.journal.last().index;
+                let answered = match &self.role {
+                    Role::Leader(lead) => lead.beat,
+                    _ => 0,
+                };
                 if let Some(other) = self.other(now, from, term, beat) {
                     if yes && index <= last {
                         other.same = other.same.max(index);
@@ -514,15 +652,15 @@ impl<F: Folder> Member<F> {
                         other.same = other.same.min(index);
                     }
                     other.sent = None;
+                    other.answered = answered;
+                    other.whole |= whole;
                 }
             }
             Body::Beaten { term, beat, index } => {
                 if let Some(other) = self.other(now, from, term, beat) {
-                    // It heard this beat, but not the entries that we sent before it.
-                    if other.sent.is_some_and(|sent| sent < beat) {
-                        other.sent = None;
-                    }
-                    other.doubts |= index < other.same;
+                    // An older beat says nothing about what came after it.
+                    let is_new = other.sent.is_none() && beat > other.answered;
+                    other.doubts |= is_new && index + 1 < other.next;
                 }
             }
             Body::Forward {
@@ -536,6 +674,7 @@ impl<F: Folder> Member<F> {
                     asker: Asker::Node { node, number },
                     ops,
                     since: now,
+                    until,
                 };
                 let gets = ask.ops.iter().filter(|op| op.is_get()).count();
                 let good = !ask.ops.is_empty() && (gets == 0 || gets == ask.ops.len());
@@ -546,9 +685,15 @@ impl<F: Folder> Member<F> {
                 }
             }
             Body::Done { number, reply } => {
-                if let Some(Forwarded { ask, .. }) = self.forwarded.remove(&number) {
+                if let Some(Forwarded { mut ask, .. }) = self.forwarded.remove(&number) {
                     match reply {
-                        Reply::Refused => self.held.push_back(ask),
+                        Reply::Refused => self.held.push_front(ask),
+                        Reply::SettledAt(index) => {
+                            // As far as our list is like the leader's, that holds for ours too.
+                            self.journal.settle(index.min(self.same));
+                            ask.until = now + STANDSTILL;
+                            self.reads.push((index, ask));
+                        }
                         reply => self.answer(ask.asker, reply),
                     }
                 }
@@ -577,6 +722,10 @@ impl<F: Folder> Member<F> {
             vote,
         } = self.journal.promise();
         let new_enough = last >= self.vote_floor();
+        if term > my_term && self.leader == Some(from) {
+            // Whoever asks for votes is no leader any more.
+            self.stop_following();
+        }
         let yes;
         if trial {
             let loyal = match self.leader {
@@ -615,8 +764,12 @@ impl<F: Folder> Member<F> {
         self.leader = None;
         self.leader_clock = None;
         self.same = 0;
+        for forwarded in self.forwarded.values_mut() {
+            forwarded.gone = true;
+        }
         if let Role::Leader(lead) = std::mem::replace(&mut self.role, Role::Follower) {
-            for ask in lead.staged {
+            let big = lead.big.into_iter().flatten();
+            for ask in lead.small.into_iter().chain(big) {
                 self.give_back(ask);
             }
             for (_, ask) in lead.reads {
@@ -654,8 +807,23 @@ impl<F: Folder> Member<F> {
             self.follow(term, Some(from))?;
         }
         self.leader_heard = now;
+        self.leader_is_same = true;
         self.be_patient(now);
         Ok(true)
+    }
+
+    /// Puts in the big values that this node passed on to the leader itself, so that they don't come back
+    /// over the network. `None` if one of them isn't here any more.
+    fn find_mine(&self, leader: usize, entries: Vec<Sent>) -> Option<Vec<Entry>> {
+        let entries = entries.into_iter().map(|sent| match sent {
+            Sent::New(entry) => Some(entry),
+            Sent::Yours { term, number, op } => {
+                let forwarded = self.forwarded.get(&number).filter(|f| f.to == leader)?;
+                let what = What::of(forwarded.ask.ops.get(op as usize)?.clone())?;
+                Some(Entry { term, what })
+            }
+        });
+        entries.collect()
     }
 
     /// Makes our list like the leader's. Says up to where it is, or where to try again.
@@ -695,7 +863,7 @@ impl<F: Folder> Member<F> {
         self.ticked = now;
         if pause > PATIENCE / 2 {
             // This program was held up itself. What the others said meanwhile may still be on its way.
-            self.leader_heard += pause;
+            self.leader_heard = (self.leader_heard + pause).min(now);
             self.patience = self.patience.max(now + PATIENCE / 2);
             if let Role::Leader(lead) = &mut self.role {
                 for other in &mut lead.others {
@@ -704,20 +872,38 @@ impl<F: Folder> Member<F> {
             }
         }
 
+        // Whatever can be answered is answered before anything is too late.
+        self.settle(now);
+        self.read()?;
+
         if !self.who.sure {
             self.make_sure(now)?;
         } else if let Role::Leader(lead) = &mut self.role {
             lead.beat_now |= now >= lead.beat_at + BEAT;
             let there = lead.others.iter().filter(|o| now < o.heard + ALONE);
             let there = 1 + there.count();
-            let late = |write: &Unsettled| now >= write.since + WRITE;
+            if lead.writes.is_empty() {
+                lead.got_on = now;
+            }
+            for other in &mut lead.others {
+                if other.sent.is_some_and(|sent| now >= sent + LOST) {
+                    other.sent = None;
+                    other.doubts = true;
+                }
+            }
+            let stands = now >= lead.got_on + STANDSTILL;
+            let late = |write: &Unsettled| {
+                stands && now >= write.since + WRITE || now >= write.since + LONGEST
+            };
             let mut over = Vec::new();
             while lead.writes.front().is_some_and(late) {
-                over.extend(lead.writes.pop_front().map(|write| write.asker));
+                let write = lead.writes.pop_front().unwrap();
+                lead.unsettled_bytes -= write.bytes;
+                over.push(write.asker);
             }
             let (late, reads): (Vec<_>, _) = std::mem::take(&mut lead.reads)
                 .into_iter()
-                .partition(|(_, ask)| now >= ask.since + HOLD);
+                .partition(|(_, ask)| now >= ask.since + WRITE);
             lead.reads = reads;
             over.extend(late.iter().map(|(_, ask)| ask.asker));
             for asker in over {
@@ -733,30 +919,35 @@ impl<F: Folder> Member<F> {
             self.stand(now, true)?;
         }
 
-        let over = |f: &Forwarded| {
-            let gone = Some(f.to) != self.leader || f.term != self.term() || !self.links[f.to];
-            let late = if gone {
+        for (number, mut forwarded) in std::mem::take(&mut self.forwarded) {
+            let is_get = forwarded.ask.ops[0].is_get();
+            let late = if forwarded.gone {
                 FORWARD_IS_OVER
             } else {
-                FORWARDED_WRITE
+                LONGEST
             };
-            now >= f.sent + late
-        };
-        let over: Vec<u64> = self
-            .forwarded
-            .iter()
-            .filter(|(_, f)| over(f))
-            .map(|(number, _)| *number)
-            .collect();
-        for number in over {
-            let forwarded = self.forwarded.remove(&number).unwrap();
-            self.answer(forwarded.ask.asker, Reply::Unknown);
+            if forwarded.gone && is_get {
+                self.held.push_front(forwarded.ask);
+            } else if now >= forwarded.sent + late {
+                self.answer(forwarded.ask.asker, Reply::Unknown);
+            } else {
+                forwarded.gone |= Some(forwarded.to) != self.leader;
+                self.forwarded.insert(number, forwarded);
+            }
+        }
+        if self.is_leader() || self.leader_to_ask().is_some() {
+            self.had_leader = now;
         }
 
+        if self.saved > now {
+            // Such a small thing must not keep a slow disk from its real work.
+            self.saved = now;
+            self.next_save = now + SAVE.max(5 * pause);
+        }
         let news = self.journal.settled_is_news() || self.who_is_news;
         if !news {
-            self.saved = now;
-        } else if now >= self.saved + SAVE {
+            self.next_save = now + SAVE;
+        } else if now >= self.next_save {
             self.write(None, None)?;
         }
         self.watch(now);
@@ -903,8 +1094,13 @@ impl<F: Folder> Member<F> {
                 };
                 self.nodes
             ],
-            staged: Vec::new(),
+            small: VecDeque::new(),
+            big: (0..self.nodes).map(|_| VecDeque::new()).collect(),
+            turn: 0,
+            unsaved: Vec::new(),
             writes: VecDeque::new(),
+            unsettled_bytes: 0,
+            got_on: now,
             reads: Vec::new(),
         });
         Ok(())
@@ -918,111 +1114,233 @@ impl<F: Folder> Member<F> {
         if ask.ops[0].is_get() {
             lead.beat_now = true;
             lead.reads.push((lead.beat + 1, ask));
+        } else if ask.bytes() <= self.limits.big {
+            lead.small.push_back(ask);
         } else {
-            lead.staged.push(ask);
+            let from = match ask.asker {
+                Asker::Here(_) => self.me,
+                Asker::Node { node, .. } => node,
+            };
+            lead.big[from].push_back(ask);
         }
     }
 
-    /// Does what has gathered since the last time.
+    /// The leader, its clock now, and when it was read, if lines can be passed on to it.
+    fn leader_to_ask(&self) -> Option<(usize, Clock, Clock)> {
+        let leader = self.leader.filter(|leader| self.links[*leader])?;
+        let (clock, heard) = self.leader_clock?;
+        Some((leader, clock, heard))
+    }
+
+    /// Does what has gathered since the last time, up to the point where the disk is needed. What it hands
+    /// over should be on its way before [`save`](Member::save).
     pub fn round(&mut self, now: Clock) -> Result<()> {
         self.pass_on(now);
-        self.write_staged()?;
-        self.settle();
-        self.send_entries()?;
+        self.settle(now);
+        self.read()?;
+        self.take_turns(now);
+        self.beat(now);
+        Ok(())
+    }
+
+    /// The second half of a round.
+    pub fn save(&mut self, now: Clock) -> Result<()> {
         if let Role::Leader(lead) = &mut self.role {
-            if std::mem::take(&mut lead.beat_now) {
-                lead.beat += 1;
-                lead.beat_at = now;
-                let (beat, others) = (lead.beat, lead.others.clone());
-                let (term, clock) = (self.term(), now);
-                for node in self.others() {
-                    let settled = self.journal.settled().min(others[node].same);
-                    self.send(
-                        node,
-                        Body::Beat {
-                            term,
-                            beat,
-                            settled,
-                            clock,
-                        },
-                    );
-                }
+            let entries = std::mem::take(&mut lead.unsaved);
+            if !entries.is_empty() {
+                let first = self.journal.last().index + 1;
+                self.write(None, Some((first, &entries)))?;
             }
         }
-        self.read()
+        self.settle(now);
+        // A group of one node has nobody to wait for.
+        self.read()?;
+        self.send_entries(now)
     }
 
     /// The lines that wait here go to the leader.
     fn pass_on(&mut self, now: Clock) {
+        let forwarded = self.forwarded.values().map(|f| f.ask.bytes());
+        let mut big: usize = forwarded.filter(|bytes| *bytes > self.limits.big).sum();
         for ask in std::mem::take(&mut self.held) {
-            if now >= ask.since + HOLD {
+            if now >= ask.until || now >= ask.since.max(self.had_leader) + HOLD {
                 self.answer(ask.asker, Reply::Refused);
-            } else if self.is_leader() {
+                continue;
+            }
+            if self.is_leader() {
                 self.take(ask);
-            } else if let (Some(to), Some((clock, heard))) = (self.leader, self.leader_clock) {
-                if !self.links[to] {
-                    self.held.push_back(ask);
-                    continue;
-                }
-                let number = self.next_number;
-                self.next_number = number.wrapping_add(1);
-                let term = self.term();
-                self.send(
-                    to,
-                    Body::Forward {
-                        term,
-                        number,
-                        until: clock + (now - heard) + FORWARD,
-                        ops: ask.ops.clone(),
-                    },
-                );
-                let sent = now;
-                let forwarded = Forwarded {
-                    ask,
-                    sent,
-                    to,
-                    term,
-                };
-                self.forwarded.insert(number, forwarded);
-            } else {
+                continue;
+            }
+            let bytes = ask.bytes();
+            let leader = self.leader_to_ask();
+            let Some((to, clock, heard)) =
+                leader.filter(|_| bytes <= self.limits.big || big < self.limits.forward)
+            else {
                 self.held.push_back(ask);
+                continue;
+            };
+            if bytes > self.limits.big {
+                big += bytes;
+            }
+            let number = self.next_number;
+            self.next_number = number.wrapping_add(1);
+            let (term, ops) = (self.term(), ask.ops.clone());
+            let until = clock + (now - heard) + FORWARD;
+            self.send(
+                to,
+                Body::Forward {
+                    term,
+                    number,
+                    until,
+                    ops,
+                },
+            );
+            let (sent, gone) = (now, false);
+            let forwarded = Forwarded {
+                ask,
+                sent,
+                to,
+                gone,
+            };
+            self.forwarded.insert(number, forwarded);
+        }
+    }
+
+    /// As the leader: puts lines into the list, and sends them to the others at once.
+    fn take_turns(&mut self, now: Clock) {
+        let term = self.term();
+        let before = self.journal.last();
+        let Role::Leader(lead) = &mut self.role else {
+            return;
+        };
+        let mut asks = Vec::new();
+        let mut bytes = 0;
+        let mut late = Vec::new();
+        while bytes < self.limits.unsettled {
+            let mut next = lead.small.pop_front();
+            if next.is_none() && lead.unsettled_bytes + bytes < self.limits.unsettled {
+                for _ in 0..self.nodes {
+                    lead.turn = (lead.turn + 1) % self.nodes;
+                    next = next.or_else(|| lead.big[lead.turn].pop_front());
+                    if next.is_some() {
+                        break;
+                    }
+                }
+            }
+            match next {
+                None => break,
+                // Whoever passed it on may have said `retry` already.
+                Some(ask) if now > ask.until => late.push(ask.asker),
+                Some(ask) => {
+                    bytes += ask.bytes();
+                    asks.push(ask);
+                }
+            }
+        }
+        for ask in asks {
+            let first = before.index + 1 + lead.unsaved.len() as u64;
+            let bytes = ask.bytes();
+            // There are no gets among them.
+            let entries = ask.ops.into_iter().filter_map(What::of);
+            let entries = entries.map(|what| Entry { term, what });
+            lead.unsaved.extend(entries);
+            lead.unsettled_bytes += bytes;
+            lead.writes.push_back(Unsettled {
+                asker: ask.asker,
+                since: ask.since,
+                first,
+                last: before.index + lead.unsaved.len() as u64,
+                bytes,
+            });
+        }
+        // As much of it as is sent at once.
+        let mut entries = Vec::new();
+        let mut bytes = 0;
+        for entry in &lead.unsaved {
+            if bytes >= self.limits.append {
+                break;
+            }
+            bytes += entry.bytes();
+            entries.push(entry.clone());
+        }
+        for asker in late {
+            self.answer(asker, Reply::Refused);
+        }
+        if entries.is_empty() {
+            return;
+        }
+        for node in self.others() {
+            let Role::Leader(lead) = &mut self.role else {
+                return;
+            };
+            let other = &mut lead.others[node];
+            let ready = other.sent.is_none() && other.next == before.index + 1 && !other.doubts;
+            if ready && self.links[node] && self.seen[node].1 {
+                other.sent = Some(now);
+                self.send_append(node, before, entries.clone());
             }
         }
     }
 
-    fn write_staged(&mut self) -> Result<()> {
-        let term = self.term();
-        let Role::Leader(lead) = &mut self.role else {
-            return Ok(());
+    fn send_append(&mut self, node: usize, before: Pos, entries: Vec<Entry>) {
+        let Role::Leader(lead) = &self.role else {
+            return;
         };
-        let staged = std::mem::take(&mut lead.staged);
-        if staged.is_empty() {
-            return Ok(());
+        // What this node passed on itself, it has already.
+        let whole = lead.others[node].whole;
+        let mut entries: Vec<Sent> = entries.into_iter().map(Sent::New).collect();
+        for write in lead.writes.iter().filter(|_| !whole) {
+            let Asker::Node { node: by, number } = write.asker else {
+                continue;
+            };
+            for index in write.first..=write.last {
+                let place = index.checked_sub(before.index + 1);
+                let entry = place.and_then(|place| entries.get_mut(place as usize));
+                if let (true, Some(Sent::New(entry))) = (by == node, entry) {
+                    if entry.bytes() > self.limits.big {
+                        let (term, op) = (entry.term, (index - write.first) as u32);
+                        entries[place.unwrap() as usize] = Sent::Yours { term, number, op };
+                    }
+                }
+            }
         }
-        let first = self.journal.last().index + 1;
-        let mut entries = Vec::new();
-        for Ask { asker, ops, since } in staged {
-            let start = first + entries.len() as u64;
-            entries.extend(ops.into_iter().map(|op| Entry {
-                term,
-                what: match op {
-                    Op::Put(key, value) => What::Put(key, value),
-                    Op::Del(key) => What::Del(key),
-                    Op::Get(_) => unreachable!("they are kept apart"),
+        let body = Body::Append {
+            term: self.term(),
+            beat: lead.beat,
+            before,
+            settled: self.journal.settled(),
+            entries,
+        };
+        self.send(node, body);
+    }
+
+    fn beat(&mut self, now: Clock) {
+        let Role::Leader(lead) = &mut self.role else {
+            return;
+        };
+        if !std::mem::take(&mut lead.beat_now) {
+            return;
+        }
+        lead.beat += 1;
+        lead.beat_at = now;
+        let (beat, others) = (lead.beat, lead.others.clone());
+        let (term, clock) = (self.term(), now);
+        for node in self.others() {
+            let settled = self.journal.settled().min(others[node].same);
+            self.send(
+                node,
+                Body::Beat {
+                    term,
+                    beat,
+                    settled,
+                    clock,
                 },
-            }));
-            lead.writes.push_back(Unsettled {
-                asker,
-                since,
-                first: start,
-                last: first + entries.len() as u64 - 1,
-            });
+            );
         }
-        self.write(None, Some((first, &entries)))
     }
 
     /// As the leader: what more than half of the nodes have on their disks is settled.
-    fn settle(&mut self) {
+    fn settle(&mut self, now: Clock) {
         let Role::Leader(lead) = &mut self.role else {
             return;
         };
@@ -1032,9 +1350,12 @@ impl<F: Folder> Member<F> {
             return;
         }
         self.journal.settle(index);
+        lead.got_on = now;
         let mut done = Vec::new();
         while lead.writes.front().is_some_and(|write| write.last <= index) {
-            done.extend(lead.writes.pop_front());
+            let write = lead.writes.pop_front().unwrap();
+            lead.unsettled_bytes -= write.bytes;
+            done.push(write);
         }
         for Unsettled {
             asker, first, last, ..
@@ -1047,48 +1368,68 @@ impl<F: Folder> Member<F> {
         }
     }
 
-    fn send_entries(&mut self) -> Result<()> {
+    fn send_entries(&mut self, now: Clock) -> Result<()> {
         for node in self.others() {
             let Role::Leader(lead) = &mut self.role else {
                 return Ok(());
             };
             let other = &mut lead.others[node];
             let news = other.doubts || other.next <= self.journal.last().index;
-            if other.sent.is_some() || !self.links[node] || !news {
+            if other.sent.is_some() || !self.links[node] || !self.seen[node].1 || !news {
                 continue;
             }
             other.doubts = false;
-            other.sent = Some(lead.beat);
-            let (beat, index) = (lead.beat, other.next - 1);
-            let entries = self.journal.entries(index + 1, self.append_bytes)?;
+            other.sent = Some(now);
+            let index = other.next - 1;
+            let entries = self.journal.entries(index + 1, self.limits.append)?;
             let term = self.journal.term_at(index).unwrap_or(0);
-            let body = Body::Append {
-                term: self.term(),
-                beat,
-                before: Pos { term, index },
-                settled: self.journal.settled(),
-                entries,
-            };
-            self.send(node, body);
+            self.send_append(node, Pos { term, index }, entries);
         }
         Ok(())
     }
 
-    /// Answers the `get`s for which we know that we were still the leader after they came.
+    /// Answers the `get`s for which we know that nothing newer was settled before they came.
     fn read(&mut self) -> Result<()> {
-        let Role::Leader(lead) = &mut self.role else {
-            return Ok(());
-        };
-        if self.journal.settled() < lead.start {
-            return Ok(());
+        let settled = self.journal.settled();
+        let mut ready: Vec<Ask> = Vec::new();
+        let (mut sent_back, mut settled_at) = (Vec::new(), Vec::new());
+        self.reads.retain_mut(|(index, ask)| {
+            let is_ready = *index <= settled;
+            if is_ready || self.ticked >= ask.until {
+                let ask = Ask {
+                    ops: std::mem::take(&mut ask.ops),
+                    ..*ask
+                };
+                match is_ready {
+                    true => ready.push(ask),
+                    false => sent_back.push(ask.asker),
+                }
+            }
+            !is_ready && self.ticked < ask.until
+        });
+        for asker in sent_back {
+            self.answer(asker, Reply::Refused);
         }
-        let beat = more_than_half(lead, self.me, lead.beat, |other| other.beat);
-        let (ready, reads) = std::mem::take(&mut lead.reads)
-            .into_iter()
-            .partition(|(needs, _)| *needs <= beat);
-        lead.reads = reads;
-        let ready: Vec<(u64, Ask)> = ready;
-        for (_, ask) in ready {
+        if let Role::Leader(lead) = &mut self.role {
+            if settled >= lead.start {
+                let beat = more_than_half(lead, self.me, lead.beat, |other| other.beat);
+                let reads = std::mem::take(&mut lead.reads);
+                for (needs, ask) in reads {
+                    match ask.asker {
+                        _ if needs > beat => lead.reads.push((needs, ask)),
+                        // It has all of it itself, or soon will.
+                        Asker::Node { node, number } => {
+                            settled_at.push(Asker::Node { node, number });
+                        }
+                        _ => ready.push(ask),
+                    }
+                }
+            }
+        }
+        for asker in settled_at {
+            self.answer(asker, Reply::SettledAt(settled));
+        }
+        for ask in ready {
             let (mut answers, mut bytes) = (Vec::new(), 0);
             for op in &ask.ops {
                 let (Op::Get(key) | Op::Del(key) | Op::Put(key, _)) = op;

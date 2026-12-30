@@ -47,13 +47,15 @@ pub enum Body {
         beat: u64,
         before: Pos,
         settled: u64,
-        entries: Vec<Entry>,
+        entries: Vec<Sent>,
     },
-    /// `yes`: my list is like yours up to `index`. No: try again behind `index`.
+    /// `yes`: my list is like yours up to `index`. No: try again behind `index`. `whole`: I don't have what
+    /// you think I passed on, so send me everything.
     Appended {
         term: u64,
         beat: u64,
         yes: bool,
+        whole: bool,
         index: u64,
     },
     /// I'm still the leader. `clock` is its clock.
@@ -80,6 +82,18 @@ pub enum Body {
     Done {
         number: u64,
         reply: Reply,
+    },
+}
+
+/// An entry on its way to another node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sent {
+    New(Entry),
+    /// The other node passed it on itself, so it has it: which `Forward` it was, and which of its ops.
+    Yours {
+        term: u64,
+        number: u64,
+        op: u32,
     },
 }
 
@@ -115,6 +129,8 @@ pub enum Answer {
 pub enum Reply {
     /// To the first ones of what was asked, at least to one. The others weren't looked at.
     Answers(Vec<Answer>),
+    /// To `get`s: whoever has the list settled up to this entry can answer them.
+    SettledAt(u64),
     /// Nobody knows whether it was done.
     Unknown,
     /// It wasn't done and never will be.
@@ -178,6 +194,34 @@ impl Entry {
     }
 }
 
+impl Sent {
+    fn add_to(&self, to: &mut Vec<u8>) {
+        match self {
+            Sent::New(entry) => {
+                to.push(0);
+                entry.add_to(to);
+            }
+            Sent::Yours { term, number, op } => {
+                to.push(1);
+                add_u64s(to, &[*term, *number]);
+                to.extend_from_slice(&op.to_le_bytes());
+            }
+        }
+    }
+
+    fn take(from: &mut Bytes<'_>) -> Option<Sent> {
+        Some(match from.u8()? {
+            0 => Sent::New(Entry::take(from)?),
+            1 => Sent::Yours {
+                term: from.number()?,
+                number: from.u64()?,
+                op: from.u32()?,
+            },
+            _ => return None,
+        })
+    }
+}
+
 impl Op {
     fn add_to(&self, to: &mut Vec<u8>) {
         match self {
@@ -212,6 +256,10 @@ impl Reply {
         match self {
             Reply::Unknown => to.push(0),
             Reply::Refused => to.push(1),
+            Reply::SettledAt(index) => {
+                to.push(3);
+                add_u64s(to, &[*index]);
+            }
             Reply::Answers(answers) => {
                 to.push(2);
                 add_list(to, answers, |to, answer| match answer {
@@ -233,6 +281,7 @@ impl Reply {
         Some(match from.u8()? {
             0 => Reply::Unknown,
             1 => Reply::Refused,
+            3 => Reply::SettledAt(from.number()?),
             2 => Reply::Answers(list(from, |from| {
                 Some(match from.u8()? {
                     0 => Answer::Ok(from.u64()?),
@@ -298,9 +347,10 @@ impl Message {
                 term,
                 beat,
                 yes,
+                whole,
                 index,
             } => {
-                out.extend_from_slice(&[5, *yes as u8]);
+                out.extend_from_slice(&[5, *yes as u8, *whole as u8]);
                 add_u64s(out, &[*term, *beat, *index]);
             }
             Body::Beat {
@@ -369,10 +419,11 @@ impl Message {
                 beat: from.number()?,
                 settled: from.number()?,
                 before: from.pos()?,
-                entries: list(&mut from, Entry::take)?,
+                entries: list(&mut from, Sent::take)?,
             },
             5 => Body::Appended {
                 yes: from.flag()?,
+                whole: from.flag()?,
                 term: from.number()?,
                 beat: from.number()?,
                 index: from.number()?,

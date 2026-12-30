@@ -14,6 +14,7 @@ use crate::error::{Doing, Error, Result};
 use crate::folder::{DataFile, Folder};
 use crate::format::{self, Change, GroupWriter, LogReader, Name, Place, State};
 use crate::log::Log;
+use crate::node::message::Op;
 use crate::store::{self, Kind};
 
 pub const FILE: &str = "minikv.node";
@@ -53,6 +54,17 @@ pub enum What {
     Start(u64),
     Put(Vec<u8>, Vec<u8>),
     Del(Vec<u8>),
+}
+
+impl What {
+    /// `None` for a `get`.
+    pub fn of(op: Op) -> Option<What> {
+        match op {
+            Op::Put(key, value) => Some(What::Put(key, value)),
+            Op::Del(key) => Some(What::Del(key)),
+            Op::Get(_) => None,
+        }
+    }
 }
 
 impl Entry {
