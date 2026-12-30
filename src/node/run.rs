@@ -152,7 +152,8 @@ impl Net {
         said.retain(|_, at| at.elapsed() < SAID);
         if !said.contains_key(what) {
             said.insert(what.into(), Instant::now());
-            let _ = writeln!(io::stderr(), "minikv: {what}");
+            // In one piece, because several nodes may write to the same place.
+            let _ = io::stderr().write_all(format!("minikv: {what}\n").as_bytes());
         }
     }
 }

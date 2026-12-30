@@ -679,7 +679,7 @@ impl<F: Folder> Journal<F> {
                 state = reader
                     .group(state, &mut |change| {
                         for (index, entry) in parts.change(change) {
-                            if index == next && index < until {
+                            if index == next && index < until && bytes < enough {
                                 bytes += entry.bytes();
                                 found.push(entry);
                                 next += 1;

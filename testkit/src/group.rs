@@ -58,10 +58,14 @@ pub struct Group {
     /// Who waits for which answer: node, start and number give the place in the history.
     waiting: BTreeMap<(usize, usize, u64), usize>,
     pub history: History,
+    /// The term of each entry that any node took for settled.
+    settled: Vec<u64>,
     /// Letters can take up to so many milliseconds.
     pub slow: usize,
     /// Now and then a letter gets lost, comes twice or takes much longer.
     pub rough: bool,
+    /// The nodes send as little as they can at once.
+    pub small: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -78,6 +82,8 @@ pub enum GroupAct {
         power: bool,
     },
     Start(usize),
+    /// Wants to be the leader, whatever the others think of that.
+    Stand(usize),
     /// The way from one to the other is cut, or works again.
     Way {
         from: usize,
@@ -121,8 +127,10 @@ impl Group {
             dice,
             waiting: BTreeMap::new(),
             history: History::default(),
+            settled: Vec::new(),
             slow: 5,
             rough: false,
+            small: false,
         }
     }
 
@@ -171,7 +179,12 @@ impl Group {
         let disk = self.nodes[node].disk.clone();
         self.nodes[node].starts += 1;
         match Member::open(disk, node, &self.list, seed, now) {
-            Ok(member) => self.nodes[node].member = Some(member),
+            Ok(mut member) => {
+                if self.small {
+                    member.append_bytes = 1;
+                }
+                self.nodes[node].member = Some(member);
+            }
             Err(e) => return self.died(node, e),
         }
         self.links();
@@ -220,6 +233,16 @@ impl Group {
         self.links();
     }
 
+    /// For a test that has two groups.
+    pub fn forget_settled(&mut self) {
+        self.settled.clear();
+    }
+
+    /// What is on its way never arrives.
+    pub fn drop_letters(&mut self) {
+        self.letters.clear();
+    }
+
     fn links(&mut self) {
         for from in 0..self.len() {
             for to in 0..self.len() {
@@ -239,6 +262,15 @@ impl Group {
     pub fn lose(&mut self, node: usize) {
         self.stop(node, true);
         self.nodes[node].disk = Sim::default();
+    }
+
+    /// Runs until it is so, but not for ever.
+    pub fn run_until(&mut self, done: impl Fn(&Group) -> bool) {
+        let end = self.now + 10_000;
+        while !done(self) {
+            assert!(self.now < end, "it doesn't happen");
+            self.run(1);
+        }
     }
 
     pub fn ask(&mut self, node: usize, ops: Vec<Op>) -> usize {
@@ -318,9 +350,25 @@ impl Group {
                     Err(_) => Vec::new(),
                 };
                 self.carry(node, out);
-                if let Err(e) = done {
-                    self.died(node, e);
+                match done {
+                    Ok(()) => self.check_settled(node),
+                    Err(e) => self.died(node, e),
                 }
+            }
+        }
+    }
+
+    /// What is settled once is the same for everybody and for ever, also if nobody was told.
+    fn check_settled(&mut self, node: usize) {
+        let journal = self.nodes[node].member.as_ref().unwrap().journal();
+        let all = journal.settled() as usize;
+        // The terms never go back, so the last one of the common ones stands for those in front of it.
+        for index in all.min(self.settled.len())..=all {
+            let term = journal.term_at(index as u64).unwrap();
+            match self.settled.get(index.wrapping_sub(1)) {
+                _ if index == 0 => {}
+                Some(settled) => assert_eq!(term, *settled, "node {node}, entry {index}"),
+                None => self.settled.push(term),
             }
         }
     }
@@ -402,6 +450,15 @@ impl Group {
                 }
             }
             GroupAct::Start(node) => self.start(node % count),
+            GroupAct::Stand(node) => {
+                let node = node % count;
+                let clock = self.clock(node);
+                if let Some(member) = &mut self.nodes[node].member {
+                    if let Err(e) = member.stand_now(clock) {
+                        self.died(node, e);
+                    }
+                }
+            }
             GroupAct::Way { from, to, works } => self.set_way(from % count, to % count, *works),
             GroupAct::Alone(node) => self.alone(node % count),
             GroupAct::AllWays => self.all_ways(),

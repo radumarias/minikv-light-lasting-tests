@@ -71,8 +71,6 @@ const ALL: Clock = 4000;
 const SAVE: Clock = 1000;
 /// Without a leader for so long, it is worth a message.
 const SILENCE: Clock = 5000;
-/// About so many bytes are sent to another node at once.
-const APPEND_BYTES: usize = 512 << 10;
 /// About so many bytes of values are read for one answer.
 const ANSWER_BYTES: usize = 1 << 20;
 
@@ -183,6 +181,8 @@ pub struct Member<F: Folder> {
     hello_at: Clock,
     enough_since: Option<Clock>,
     lost: bool,
+    /// It waits for a node that waits for this one.
+    stuck_since: Option<Clock>,
     /// Lines that nobody took yet.
     held: VecDeque<Ask>,
     forwarded: BTreeMap<u64, Forwarded>,
@@ -191,6 +191,8 @@ pub struct Member<F: Folder> {
     said_silence: bool,
     said_group: bool,
     out: Vec<Out>,
+    /// About so many bytes are sent to another node at once. (The tests set it lower.)
+    pub append_bytes: usize,
 }
 
 fn next_random(state: &mut u64) -> u64 {
@@ -250,6 +252,7 @@ impl<F: Folder> Member<F> {
             hello_at: now,
             enough_since: None,
             lost: false,
+            stuck_since: None,
             held: VecDeque::new(),
             forwarded: BTreeMap::new(),
             next_number,
@@ -257,6 +260,7 @@ impl<F: Folder> Member<F> {
             said_silence: false,
             said_group: false,
             out: Vec::new(),
+            append_bytes: 512 << 10,
         };
         member.be_patient(now);
         Ok(member)
@@ -726,10 +730,7 @@ impl<F: Folder> Member<F> {
         } else if now >= self.patience {
             self.stop_following();
             self.be_patient(now);
-            // A list that is too old gets no votes anyway.
-            if self.journal.last() >= self.who.floor {
-                self.stand(now, true)?;
-            }
+            self.stand(now, true)?;
         }
 
         let over = |f: &Forwarded| {
@@ -809,6 +810,15 @@ impl<F: Folder> Member<F> {
                 self.lost = false;
                 let vote = Vote::Forgotten;
                 self.write(Some(Promise { term, vote }), None)?;
+            } else if all && now >= *self.stuck_since.get_or_insert(now) + SILENCE {
+                self.stuck_since = Some(Clock::MAX - SILENCE);
+                self.out.push(Out::Say(
+                    "another node has an empty folder too, or is of another group. What they have \
+                     forgotten can be something that was answered with ok, so these nodes can't go on \
+                     by themselves. A folder that is still good can be read with scan while its node is \
+                     stopped"
+                        .into(),
+                ));
             }
         } else {
             let enough = self.enough(welcomes().count() + 1);
@@ -836,6 +846,10 @@ impl<F: Folder> Member<F> {
 
     /// Asks for votes.
     fn stand(&mut self, now: Clock, trial: bool) -> Result<()> {
+        // Its own vote is a vote like any other.
+        if self.journal.last() < self.who.floor {
+            return Ok(());
+        }
         let mut yes = vec![false; self.nodes];
         yes[self.me] = true;
         self.role = Role::Candidate { trial, yes };
@@ -847,6 +861,16 @@ impl<F: Folder> Member<F> {
         let last = self.journal.last();
         self.send_all(Body::AskVote { trial, term, last });
         self.count_votes(now)
+    }
+
+    /// Only for the tests: asks for votes at once and without a trial. That is no way to treat a leader,
+    /// but nothing may go wrong with it.
+    pub fn stand_now(&mut self, now: Clock) -> Result<()> {
+        if self.who.sure {
+            self.stop_following();
+            self.stand(now, false)?;
+        }
+        Ok(())
     }
 
     fn count_votes(&mut self, now: Clock) -> Result<()> {
@@ -1036,7 +1060,7 @@ impl<F: Folder> Member<F> {
             other.doubts = false;
             other.sent = Some(lead.beat);
             let (beat, index) = (lead.beat, other.next - 1);
-            let entries = self.journal.entries(index + 1, APPEND_BYTES)?;
+            let entries = self.journal.entries(index + 1, self.append_bytes)?;
             let term = self.journal.term_at(index).unwrap_or(0);
             let body = Body::Append {
                 term: self.term(),

@@ -17,11 +17,13 @@ fn act() -> impl Strategy<Value = GroupAct> {
     ];
     let ops = prop::collection::vec((0..3u8, 0..10u8), 1..4);
     prop_oneof![
+        8 => (1..40u16).prop_map(GroupAct::Run),
         8 => (1..400u16).prop_map(GroupAct::Run),
         4 => (400..4000u16).prop_map(GroupAct::Run),
         24 => (node.clone(), ops).prop_map(|(node, ops)| GroupAct::Ask { node, ops }),
         3 => (node.clone(), any::<bool>()).prop_map(|(node, power)| GroupAct::Stop { node, power }),
         5 => node.clone().prop_map(GroupAct::Start),
+        4 => node.clone().prop_map(GroupAct::Stand),
         2 => (node.clone(), node.clone(), any::<bool>())
             .prop_map(|(from, to, works)| GroupAct::Way { from, to, works }),
         2 => node.clone().prop_map(GroupAct::Alone),
@@ -46,11 +48,13 @@ proptest! {
         nodes in nodes(),
         seed in any::<u64>(),
         slow in prop_oneof![Just(5usize), Just(80), Just(600)],
-        acts in prop::collection::vec(act(), 1..80),
+        small in any::<bool>(),
+        acts in prop::collection::vec(act(), 1..100),
     ) {
         let mut group = Group::new(nodes, seed);
         group.slow = slow;
         group.rough = true;
+        group.small = small;
         group.start_all();
         for act in &acts {
             group.act(act);
@@ -269,6 +273,7 @@ fn two_groups_stay_apart() {
     group.stop(0, false);
     group.lose(1);
     group.lose(2);
+    group.forget_settled();
     group.start(1);
     group.start(2);
     assert!(matches!(
@@ -309,4 +314,122 @@ fn a_write_that_got_retry_does_not_come_late() {
         assert_eq!(group.insist(&[other], get("milk")), value("new"));
         group.check();
     }
+}
+
+/// What a node was told of another one, it still knows after a power cut.
+#[test]
+fn a_node_that_was_seen_once_is_remembered() {
+    for seed in 0..30 {
+        let mut group = Group::new(3, seed);
+        group.start(0);
+        group.start(2);
+        group.insist(&[0, 2], put("a", "1"));
+        group.run(2000);
+        group.start(1);
+        group.run_until(|group| group.member(1).is_some_and(Member::is_sure));
+        group.stop(0, true);
+        group.stop(2, true);
+        group.lose(1);
+        (0..3).for_each(|node| group.start(node));
+        assert_eq!(group.insist(&[1], get("a")), value("1"));
+        assert!(group.said(1).iter().any(|what| what.contains("empty")));
+        group.check();
+    }
+}
+
+/// The way to the leader breaks while a write is on it. The write arrives all the same, but not after the
+/// client was told `retry` and has gone on.
+#[test]
+fn a_write_on_a_broken_way_does_not_come_late() {
+    for seed in 0..60 {
+        let mut group = working(3, seed);
+        let leader = group.leader().unwrap();
+        let other = (leader + 1) % 3;
+        group.run(300);
+        group.slow = 1000;
+        let first = group.ask(other, put("milk", "old"));
+        group.run(30);
+        group.slow = 5;
+        group.set_way(other, leader, false);
+        group.run_until(|group| group.heard(first).is_some());
+        group.insist(&[leader], put("milk", "new"));
+        group.run(3000);
+        group.all_ways();
+        assert_eq!(group.insist(&[other], get("milk")), value("new"));
+        group.check();
+    }
+}
+
+/// More than half of the nodes have an entry of an older term, but it can still be replaced: nobody may
+/// take it for settled. (This is the case in figure 8 of the paper about Raft.)
+#[test]
+fn an_old_entry_is_not_settled_by_counting() {
+    for seed in 0..40 {
+        let mut group = Group::new(5, seed);
+        group.small = true;
+        group.start_all();
+        group.insist(&[0], put("milk", "2"));
+        // The first time its term may be too low.
+        let lead = |group: &mut Group, node: usize| {
+            for step in 0.. {
+                match group.member(node).is_some_and(Member::is_leader) {
+                    true => return,
+                    false if step % 30 == 0 => group.act(&GroupAct::Stand(node)),
+                    false => group.run(1),
+                }
+            }
+        };
+        lead(&mut group, 0);
+        group.run(1000);
+        // Only node 1 gets this one.
+        (2..5).for_each(|node| group.set_way(0, node, false));
+        let last = group.member(0).unwrap().journal().last().index;
+        group.ask(0, put("milk", "3"));
+        group.run_until(|group| group.member(1).unwrap().journal().last().index > last);
+        group.stop(0, false);
+        // Node 4 is the leader for a moment, but nobody hears of what it begins.
+        group.all_ways();
+        lead(&mut group, 4);
+        group.drop_letters();
+        group.stop(4, false);
+        // Node 0 is the leader again and sends the old one to the others.
+        group.start(0);
+        lead(&mut group, 0);
+        group.slow = 300;
+        group.run_until(|group| group.member(0).unwrap().journal().settled() > last);
+        group.slow = 5;
+        group.drop_letters();
+        group.stop(0, false);
+        // If the old one was settled too early, node 4 replaces it now, and the nodes say so.
+        group.start(4);
+        for _ in 0..10 {
+            group.act(&GroupAct::Stand(4));
+            group.run(50);
+        }
+        group.check();
+    }
+}
+
+/// Then nobody can know what is missing. They say so and answer nothing.
+#[test]
+fn two_lost_folders_are_too_many() {
+    let mut group = working(3, 1);
+    group.lose(1);
+    group.lose(2);
+    group.start(1);
+    group.start(2);
+    group.run(15_000);
+    for node in 0..3 {
+        let place = group.ask(node, get("milk"));
+        group.run(4000);
+        assert!(!matches!(
+            group.heard(place),
+            Some(Reply::Answers(_)) | None
+        ));
+    }
+    let said = group
+        .said(1)
+        .iter()
+        .filter(|what| what.contains("empty folder too"));
+    assert_eq!(said.count(), 1);
 }
