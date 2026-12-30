@@ -1,10 +1,13 @@
-//! What the store needs from the disk, and the real thing.
+//! What the store needs from the disk and the clock, and the real thing.
 
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{fchown, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::format::Time;
 
 /// The folder of a store. Names are plain file names in it.
 pub trait Folder {
@@ -26,6 +29,8 @@ pub trait Folder {
     fn sync(&self) -> io::Result<()>;
     /// The folder itself, and those above it, are safe after this.
     fn sync_parents(&self) -> io::Result<()>;
+    /// What the computer's clock says. Somebody may set it, back too.
+    fn now(&self) -> Time;
 }
 
 pub trait DataFile {
@@ -149,6 +154,11 @@ impl Folder for RealFolder {
             sync_if_possible(above)?;
         }
         Ok(())
+    }
+
+    fn now(&self) -> Time {
+        let since_1970 = SystemTime::now().duration_since(UNIX_EPOCH);
+        since_1970.map_or(0, |d| d.as_millis() as Time)
     }
 }
 

@@ -19,6 +19,10 @@
 //! them. So a change that is missing, moved or from another file is noticed too.
 //!
 //! The first group of a file is what the file was made with: nothing, or what `compact` kept.
+//!
+//! A `put` whose key ends by itself is an entry of its own kind, which says when that is. Files from
+//! before there was such a kind are right files. A minikv from that time calls a file with such an
+//! entry damaged, and leaves it alone.
 
 use crate::crc;
 use crate::error::{Doing, Error, Result};
@@ -28,6 +32,9 @@ pub const MAX_KEY: usize = 1024;
 pub const MAX_VALUE: usize = 1_000_000;
 
 pub const NAME: &[u8; 16] = b"minikv store 1\n\0";
+/// Milliseconds since 1970.
+pub type Time = u64;
+
 pub const PAGE: u64 = 4096;
 pub const LOG_START: u64 = 3 * PAGE;
 pub const STATE_LEN: usize = 40;
@@ -35,6 +42,7 @@ pub const STATE_LEN: usize = 40;
 const PUT: u8 = 1;
 const DEL: u8 = 2;
 const END: u8 = 3;
+const PUT_UNTIL: u8 = 4;
 const CHECK_LEN: usize = 8;
 const END_LEN: usize = 1 + 8 + 8 + CHECK_LEN;
 
@@ -119,17 +127,24 @@ impl GroupWriter {
         }
     }
 
-    /// `None` takes the key away.
-    pub fn change(&mut self, key: &[u8], value: Option<&[u8]>) {
+    /// No value takes the key away. With `until`, the key ends by itself at that time.
+    pub fn change(&mut self, key: &[u8], value: Option<&[u8]>, until: Option<Time>) {
         assert!((1..=MAX_KEY).contains(&key.len()));
         let from = self.bytes.len();
-        self.bytes.push(if value.is_some() { PUT } else { DEL });
+        self.bytes.push(match (value, until) {
+            (None, _) => DEL,
+            (Some(_), None) => PUT,
+            (Some(_), Some(_)) => PUT_UNTIL,
+        });
         self.bytes
             .extend_from_slice(&(key.len() as u16).to_le_bytes());
         if let Some(value) = value {
             assert!(value.len() <= MAX_VALUE);
             self.bytes
                 .extend_from_slice(&(value.len() as u32).to_le_bytes());
+            if let Some(until) = until {
+                self.bytes.extend_from_slice(&until.to_le_bytes());
+            }
         }
         self.bytes.extend_from_slice(key);
         self.bytes.extend_from_slice(value.unwrap_or_default());
@@ -165,9 +180,17 @@ pub struct Change<'a> {
 /// Where a change is, and all it takes to check it once more by itself.
 #[derive(Clone, Copy, Debug)]
 pub struct Place {
+    /// From this time on the key is gone.
+    pub until: Option<Time>,
     at: u64,
     len: u32,
     check_before: u64,
+}
+
+impl Place {
+    pub fn has_ended(&self, now: Time) -> bool {
+        self.until.is_some_and(|until| now >= until)
+    }
 }
 
 enum Entry<'a> {
@@ -179,12 +202,13 @@ enum Entry<'a> {
 fn entry_len(start: &[u8]) -> Option<usize> {
     let key_len = || Some(u16::from_le_bytes(start.get(1..3)?.try_into().ok()?) as usize);
     let len = match *start.first()? {
-        PUT => {
+        kind @ (PUT | PUT_UNTIL) => {
             let value_len = u32::from_le_bytes(start.get(3..7)?.try_into().ok()?) as usize;
             if value_len > MAX_VALUE {
                 return None;
             }
-            1 + 2 + 4 + key_len()? + value_len + CHECK_LEN
+            let until_len = if kind == PUT_UNTIL { 8 } else { 0 };
+            1 + 2 + 4 + until_len + key_len()? + value_len + CHECK_LEN
         }
         DEL => 1 + 2 + key_len()? + CHECK_LEN,
         END => return Some(END_LEN),
@@ -205,12 +229,17 @@ fn entry(bytes: &[u8], at: u64, check_before: u64) -> Option<(Entry<'_>, u64)> {
         return Some((Entry::End { groups, writes }, check));
     }
     let key_len = u16::from_le_bytes([body[1], body[2]]) as usize;
-    let key_at = if body[0] == PUT { 7 } else { 3 };
+    let (key_at, until) = match body[0] {
+        PUT => (7, None),
+        PUT_UNTIL => (15, Some(u64_at(body, 7))),
+        _ => (3, None),
+    };
     let (key, value) = body[key_at..].split_at(key_len);
     let change = Change {
         key,
-        value: (body[0] == PUT).then_some(value),
+        value: (body[0] != DEL).then_some(value),
         place: Place {
+            until,
             at,
             len: bytes.len() as u32,
             check_before,

@@ -9,7 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_minikv");
 
@@ -143,6 +143,22 @@ fn wrong_commands_do_nothing() {
         &[b"put"],
         &[b"put", b"a"],
         &[b"put", b"a", b"b", b"c"],
+        &[b"put", b"a", b"b", b"ttl"],
+        &[b"put", b"a", b"b", b"ttl", b""],
+        &[b"put", b"a", b"b", b"ttl", b"0"],
+        &[b"put", b"a", b"b", b"ttl", b"1000000001"],
+        &[b"put", b"a", b"b", b"ttl", b"18446744073709551617"],
+        &[b"put", b"a", b"b", b"ttl", b"+5"],
+        &[b"put", b"a", b"b", b"ttl", b"-5"],
+        &[b"put", b"a", b"b", b"ttl", b"1.5"],
+        &[b"put", b"a", b"b", b"ttl", b" 5"],
+        &[b"put", b"a", b"b", b"ttl", b"5s"],
+        &[b"put", b"a", b"b", b"ttl", "\u{665}".as_bytes()],
+        &[b"put", b"a", b"b", b"TTL", b"5"],
+        &[b"put", b"a", b"b", b"ttl", b"5", b"6"],
+        &[b"put", b"a", b"ttl", b"5"],
+        &[b"put", b"", b"b", b"ttl", b"5"],
+        &[b"del", b"a", b"ttl", b"5"],
         &[b"put", b"", b"b"],
         &[b"put", &long_key, b"b"],
         &[b"del"],
@@ -232,6 +248,18 @@ fn load_stops_at_a_wrong_line() {
         "Put a b",
         " put a b",
         "compact\r",
+        "put a b ttl 0",
+        "put a b ttl 1000000001",
+        "put a b ttl 99999999999999999999999",
+        "put a b ttl ",
+        "put a b ttl 5s",
+        "put a b ttl -5",
+        "put a b ttl +5",
+        "put a b ttl 5\r",
+        "put a b ttl 5\t",
+        "put a  ttl x",
+        "put  b ttl 5",
+        "del a ttl 5",
         &long_del,
     ] {
         let shop = shop();
@@ -669,4 +697,116 @@ fn a_hundred_thousand_keys() {
         .collect();
     assert_eq!(keys.len(), 100_000);
     assert!(keys.windows(2).all(|w| w[0] < w[1]));
+}
+
+/// Runs `ask` until it says something else than `first`, and gives that and when it happened.
+fn wait_for_change<T: PartialEq>(first: &T, ask: impl Fn() -> T) -> (T, Instant) {
+    loop {
+        let now = ask();
+        if now != *first {
+            return (now, Instant::now());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_key_that_ends_by_itself() {
+    let shop = shop();
+    assert_eq!(shop.say("put session old"), ok("ok 1\n"));
+    assert_eq!(shop.say("put z 1 ttl 1000000000"), ok("ok 2\n"));
+    let before = Instant::now();
+    assert_eq!(shop.say("put session anna ttl 2"), ok("ok 3\n"));
+    let after = Instant::now();
+    assert_eq!(shop.say("scan"), ok("session\tanna\nz\t1\n"));
+    // The end stays the same behind a compact.
+    assert_eq!(shop.say("compact"), ok("ok 3\n"));
+    let (gone, at) = wait_for_change(&ok("anna\n"), || shop.say("get session"));
+    assert_eq!(gone, (1, "".into()));
+    assert!(at - before >= Duration::from_secs(2), "too early");
+    assert!(at - after < Duration::from_secs(4), "too late");
+    assert_eq!(shop.say("scan"), ok("z\t1\n"));
+    assert_eq!(shop.say("del session"), ok("ok 4\n"));
+    assert_eq!(shop.say("compact"), ok("ok 4\n"));
+}
+
+#[test]
+fn the_last_put_says_when_a_key_ends() {
+    let shop = shop();
+    let input = b"put a 1 ttl 1\nput a 2\nput b 1\nput b 2 ttl 1\nput c 1 ttl 1\nput c 2 ttl 900\n";
+    assert_eq!(shop.load(input), (0, oks(1..=6).into()));
+    let first = shop.say("scan");
+    assert_eq!(first, ok("a\t2\nb\t2\nc\t2\n"));
+    let left = ok("a\t2\nc\t2\n");
+    assert_eq!(wait_for_change(&first, || shop.say("scan")).0, left);
+    // What has ended takes no more room.
+    let before = fs::metadata(shop.data()).unwrap().len();
+    assert_eq!(shop.say("compact"), ok("ok 6\n"));
+    assert!(fs::metadata(shop.data()).unwrap().len() < before - 100);
+    assert_eq!(shop.say("scan"), left);
+    assert!(!fs::read(shop.data()).unwrap().contains(&b'b'));
+}
+
+#[test]
+fn lines_with_a_time() {
+    let shop = shop();
+    let lines: &[(&str, &str)] = &[
+        ("put a 1 ttl 60", "a\t1\n"),
+        ("put b two  words  ttl 0000000060", "b\ttwo  words \n"),
+        ("put c  ttl 1000000000", "c\t\n"),
+        // Nothing in front of ttl, not even a space: that is the value, as before.
+        ("put d ttl 60", "d\tttl 60\n"),
+        ("put e ttl 0", "e\tttl 0\n"),
+        ("put f x ttl 60 ", "f\tx ttl 60 \n"),
+        ("put g x ttl 60 y", "g\tx ttl 60 y\n"),
+        ("put h xttl 60", "h\txttl 60\n"),
+        ("put i x TTL 60", "i\tx TTL 60\n"),
+        ("put j x ttl", "j\tx ttl\n"),
+        ("put k x ttl 5 ttl 60", "k\tx ttl 5\n"),
+        ("put ttl ttl ttl 60", "ttl\tttl\n"),
+    ];
+    let input: Vec<&str> = lines.iter().map(|l| l.0).collect();
+    let answers = oks(1..=lines.len() as u64);
+    assert_eq!(shop.load(input.join("\n").as_bytes()), (0, answers.into()));
+    let list: String = lines.iter().map(|l| l.1).collect();
+    assert_eq!(shop.say("scan"), ok(&list));
+    // As a command, a value can be anything.
+    shop.run(&[b"put", b"a", b"x ttl 1"]);
+    assert_eq!(shop.say("get a"), ok("x ttl 1\n"));
+}
+
+/// The start of a line that is too long can look like a right line.
+#[test]
+fn the_longest_lines_with_a_time() {
+    let shop = shop();
+    let line = |value: usize, seconds: &str| {
+        let (key, value) = ("k".repeat(1024), "v".repeat(value));
+        format!("put {key} {value} ttl {seconds}\nput z 1\n")
+    };
+    let longest = line(1_000_000, "1000000000");
+    assert_eq!(shop.load(longest.as_bytes()), (0, oks(1..=2).into()));
+    for wrong in [
+        line(1_000_001, "5"),
+        line(1_000_000, "10000000000"),
+        line(1_000_000, "00000000005"),
+        line(1_000_000, &("0".repeat(3_000_000) + "5")),
+    ] {
+        assert_eq!(shop.load(wrong.as_bytes()), (2, vec![]));
+    }
+    assert_eq!(shop.say("compact"), ok("ok 2\n"));
+}
+
+/// `tests/stores/before-ends.data` was written by the program as it was before keys could end.
+#[test]
+fn a_store_from_before_keeps_working() {
+    let shop = shop();
+    fs::create_dir(&shop.dir).unwrap();
+    fs::write(shop.data(), include_bytes!("stores/before-ends.data")).unwrap();
+    let list = "eggs\t6\nnote\tsee ttl 60\ntea\t\n";
+    assert_eq!(shop.say("scan"), ok(list));
+    assert_eq!(shop.say("get milk"), (1, "".into()));
+    assert_eq!(shop.say("put session anna ttl 900"), ok("ok 9\n"));
+    assert_eq!(shop.say("compact"), ok("ok 9\n"));
+    let list = "eggs\t6\nnote\tsee ttl 60\nsession\tanna\ntea\t\n";
+    assert_eq!(shop.say("scan"), ok(list));
 }

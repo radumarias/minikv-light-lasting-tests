@@ -5,13 +5,16 @@
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use minikv::error::Error;
+use minikv::folder::Folder;
 use minikv::store::{Writer, DATA};
-use minikv_testkit::{batch_of, Model, Sim};
+use minikv_testkit::{batch_of, Model, Seen, Sim, To};
 
 #[derive(Arbitrary, Debug)]
 enum Do {
-    Write(Vec<(u8, Option<Vec<u8>>)>),
+    /// The number: 0 deletes, from 200 on the key ends after so many seconds.
+    Write(Vec<(u8, u8, Vec<u8>)>),
     Compact,
+    Clock(i16),
 }
 
 #[derive(Arbitrary, Debug)]
@@ -46,10 +49,23 @@ fuzz_target!(|data: (Vec<Do>, Vec<Harm>)| {
     for act in acts {
         match act {
             Do::Write(changes) => {
-                let changes: Vec<_> = changes.into_iter().map(|(k, v)| (vec![k % 8], v)).collect();
-                writer.write(&batch_of(&changes, &mut model)).unwrap();
+                let to = |kind, value| match kind {
+                    0 => To::Del,
+                    1..200 => To::Put(value),
+                    _ => To::PutFor(value, kind as u64 - 199),
+                };
+                let changes: Vec<_> = changes
+                    .into_iter()
+                    .map(|(key, kind, value)| (vec![key % 8], to(kind, value)))
+                    .collect();
+                let batch = batch_of(&sim, &changes, &mut model);
+                writer.write(&batch).unwrap();
             }
-            Do::Compact => writer.compact().unwrap(),
+            Do::Compact => {
+                model.compact(sim.now());
+                writer.compact().unwrap();
+            }
+            Do::Clock(ms) => sim.set_clock(sim.now().saturating_add_signed(ms.into())),
         }
     }
     drop(writer);
@@ -87,9 +103,12 @@ fuzz_target!(|data: (Vec<Do>, Vec<Harm>)| {
         }
     }
     sim.put(DATA, bytes.clone());
-    let read = Model::read(&sim);
+    let read = Seen::read(&sim);
     match read {
-        Ok(there) => assert_eq!(there, model),
+        Ok(there) => {
+            assert_eq!(there, model.seen(&sim));
+            model.check_all_ends(&sim);
+        }
         Err(Error::Damaged(_)) => {
             assert!(bytes != good);
             assert!(matches!(

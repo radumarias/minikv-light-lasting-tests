@@ -5,7 +5,8 @@
 use libfuzzer_sys::fuzz_target;
 use minikv::cli;
 use minikv::error::Error;
-use minikv_testkit::{Model, Sim};
+use minikv::folder::Folder;
+use minikv_testkit::{batch_of, Model, Seen, Sim, To};
 use std::io::Read;
 
 struct Pieces<'a> {
@@ -26,15 +27,34 @@ impl Read for Pieces<'_> {
 }
 
 /// `None` for a wrong line. `Some(None)` for compact.
-#[allow(clippy::type_complexity)]
-fn simple(line: &[u8]) -> Option<Option<(Vec<u8>, Option<Vec<u8>>)>> {
+fn simple(line: &[u8]) -> Option<Option<(Vec<u8>, To)>> {
+    if line.len() > 4 + 1024 + 1 + 1_000_000 + 5 + 10 {
+        return None;
+    }
     let mut words = line.splitn(3, |&b| b == b' ');
     let right = |key: &[u8]| (1..=1024).contains(&key.len());
     match (words.next()?, words.next(), words.next()) {
         (b"compact", None, None) => Some(None),
-        (b"del", Some(key), None) if right(key) => Some(Some((key.into(), None))),
-        (b"put", Some(key), Some(value)) if right(key) && value.len() <= 1_000_000 => {
-            Some(Some((key.into(), Some(value.into()))))
+        (b"del", Some(key), None) if right(key) => Some(Some((key.into(), To::Del))),
+        (b"put", Some(key), Some(value)) if right(key) => {
+            let words: Vec<&[u8]> = value.split(|&b| b == b' ').collect();
+            let (value, to) = match &words[..] {
+                // At least one word in front of `ttl`, which may be empty.
+                [before @ .., b"ttl", digits] if !before.is_empty() => {
+                    let mut seconds = 0u64;
+                    for digit in digits.iter() {
+                        let digit = (*digit as char).to_digit(10)?;
+                        seconds = seconds.saturating_mul(10).saturating_add(digit.into());
+                    }
+                    if !(1..=1_000_000_000).contains(&seconds) {
+                        return None;
+                    }
+                    let value = before.join(&b' ');
+                    (value.clone(), To::PutFor(value, seconds))
+                }
+                _ => (value.to_vec(), To::Put(value.to_vec())),
+            };
+            (value.len() <= 1_000_000).then_some(Some((key.into(), to)))
         }
         _ => None,
     }
@@ -43,6 +63,7 @@ fn simple(line: &[u8]) -> Option<Option<(Vec<u8>, Option<Vec<u8>>)>> {
 fuzz_target!(|data: (Vec<u8>, &[u8])| {
     let (mut sizes, input) = data;
     sizes.push(255);
+    let sim = Sim::default();
     let mut model = Model::default();
     let mut answers = String::new();
     let mut code = 0;
@@ -56,14 +77,14 @@ fuzz_target!(|data: (Vec<u8>, &[u8])| {
                 code = 2;
                 break;
             }
-            Some(Some((key, Some(value)))) => model.put(&key, &value),
-            Some(Some((key, None))) => model.del(&key),
-            Some(None) => {}
+            Some(Some((key, to))) => {
+                batch_of(&sim, &[(key, to)], &mut model);
+            }
+            Some(None) => model.compact(sim.now()),
         }
         answers += &format!("ok {}\n", model.writes);
     }
 
-    let sim = Sim::default();
     let mut out = Vec::new();
     let mut pieces = Pieces {
         rest: input,
@@ -76,5 +97,6 @@ fuzz_target!(|data: (Vec<u8>, &[u8])| {
         _ => assert!(matches!(ended, Err(Error::Usage(_)))),
     }
     assert_eq!(String::from_utf8(out).unwrap(), answers);
-    assert_eq!(Model::read(&sim).unwrap(), model);
+    assert_eq!(Seen::read(&sim).unwrap(), model.seen(&sim));
+    model.check_all_ends(&sim);
 });

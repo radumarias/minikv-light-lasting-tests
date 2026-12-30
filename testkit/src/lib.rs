@@ -1,13 +1,14 @@
-//! For the tests and the fuzz targets: a folder in memory that can be stopped at any moment, and a
-//! simple model of what a store has to answer.
+//! For the tests and the fuzz targets: a folder in memory that can be stopped at any moment, with a
+//! clock that can be set, and a simple model of what a store has to answer.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::rc::Rc;
 
 use minikv::error::{Error, Result};
 use minikv::folder::{DataFile, Folder};
+use minikv::format::Time;
 use minikv::store::{self, Batch, Writer};
 
 /// Small random numbers from a seed, always the same ones.
@@ -103,6 +104,7 @@ struct World {
     stopped: bool,
     full: bool,
     steps: usize,
+    clock: Time,
 }
 
 enum Step {
@@ -155,8 +157,16 @@ impl World {
 }
 
 /// A folder in memory. Clones are the same folder.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Sim(Rc<RefCell<World>>);
+
+impl Default for Sim {
+    fn default() -> Self {
+        let sim = Sim(Default::default());
+        sim.set_clock(1_000_000);
+        sim
+    }
+}
 
 pub struct SimFile(Sim, usize);
 
@@ -180,6 +190,10 @@ impl Sim {
         w.stopped = false;
         w.full = false;
         w.trouble = None;
+    }
+
+    pub fn set_clock(&self, now: Time) {
+        self.0.borrow_mut().clock = now;
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -331,6 +345,10 @@ impl Folder for Sim {
     fn sync_parents(&self) -> io::Result<()> {
         Ok(())
     }
+
+    fn now(&self) -> Time {
+        self.0.borrow().clock
+    }
 }
 
 impl DataFile for SimFile {
@@ -393,17 +411,29 @@ impl DataFile for SimFile {
     }
 }
 
-/// What a store has to answer.
+type Pairs = BTreeMap<Vec<u8>, Vec<u8>>;
+
+/// What was stored, and when it ends.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Model {
     pub writes: u64,
-    pub pairs: BTreeMap<Vec<u8>, Vec<u8>>,
+    pub pairs: BTreeMap<Vec<u8>, (Vec<u8>, Option<Time>)>,
+}
+
+/// What a store answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub writes: u64,
+    pub pairs: Pairs,
+    /// What it would answer if the clock were set back to 0. So this also shows what has ended and is
+    /// still in the file.
+    pub kept: Pairs,
 }
 
 impl Model {
-    pub fn put(&mut self, key: &[u8], value: &[u8]) {
+    pub fn put(&mut self, key: &[u8], value: &[u8], until: Option<Time>) {
         self.writes += 1;
-        self.pairs.insert(key.to_vec(), value.to_vec());
+        self.pairs.insert(key.to_vec(), (value.to_vec(), until));
     }
 
     pub fn del(&mut self, key: &[u8]) {
@@ -411,36 +441,101 @@ impl Model {
         self.pairs.remove(key);
     }
 
-    /// Everything the store in this folder answers. Fails if two ways to ask disagree.
-    pub fn read(folder: &Sim) -> Result<Model> {
-        let mut listed = Vec::new();
-        if let Some(list) = store::list(folder)? {
-            list.each(&mut |key, value| {
-                listed.push((key.to_vec(), value.to_vec()));
-                Ok(())
-            })?;
+    pub fn compact(&mut self, now: Time) {
+        self.pairs
+            .retain(|_, (_, until)| until.is_none_or(|until| now < until));
+    }
+
+    fn pairs_at(&self, now: Time) -> Pairs {
+        let mut there = self.clone();
+        there.compact(now);
+        there.pairs.into_iter().map(|(k, (v, _))| (k, v)).collect()
+    }
+
+    /// What the store has to answer now.
+    pub fn seen(&self, folder: &Sim) -> Seen {
+        Seen {
+            writes: self.writes,
+            pairs: self.pairs_at(folder.now()),
+            kept: self.pairs_at(0),
         }
-        assert!(listed.windows(2).all(|w| w[0].0 < w[1].0), "wrong order");
-        for (key, value) in &listed {
-            assert_eq!(store::get(folder, key)?.as_ref(), Some(value));
+    }
+
+    /// Moves the clock to each moment at which a key ends, and just before it.
+    pub fn check_all_ends(&self, folder: &Sim) {
+        let now = folder.now();
+        let ends: BTreeSet<Time> = self
+            .pairs
+            .values()
+            .filter_map(|(_, until)| *until)
+            .collect();
+        for end in ends {
+            for clock in [end - 1, end] {
+                folder.set_clock(clock);
+                assert_eq!(list(folder).unwrap(), self.pairs_at(clock), "at {clock}");
+            }
+        }
+        folder.set_clock(now);
+    }
+}
+
+/// The answers of `scan` and `get`. Fails if they disagree.
+fn list(folder: &Sim) -> Result<Pairs> {
+    let mut listed = Vec::new();
+    if let Some(list) = store::list(folder)? {
+        list.each(&mut |key, value| {
+            listed.push((key.to_vec(), value.to_vec()));
+            Ok(())
+        })?;
+    }
+    assert!(listed.windows(2).all(|w| w[0].0 < w[1].0), "wrong order");
+    for (key, value) in &listed {
+        assert_eq!(store::get(folder, key)?.as_ref(), Some(value));
+    }
+    Ok(listed.into_iter().collect())
+}
+
+impl Seen {
+    /// Everything the store in this folder answers. Fails if two ways to ask disagree.
+    pub fn read(folder: &Sim) -> Result<Seen> {
+        let now = folder.now();
+        let pairs = list(folder)?;
+        folder.set_clock(0);
+        let kept = list(folder);
+        folder.set_clock(now);
+        let kept = kept?;
+        for key in kept.keys().filter(|key| !pairs.contains_key(*key)) {
+            assert_eq!(store::get(folder, key)?, None, "it has ended");
         }
         let writes = match folder.exists(store::DATA) {
             Ok(true) => Writer::open(folder)?.writes(),
             _ => 0,
         };
-        Ok(Model {
+        Ok(Seen {
             writes,
-            pairs: listed.into_iter().collect(),
+            pairs,
+            kept,
         })
     }
+}
+
+/// What to do with a key.
+#[derive(Clone, Debug)]
+pub enum To {
+    Put(Vec<u8>),
+    /// It ends after so many seconds.
+    PutFor(Vec<u8>, u64),
+    Del,
 }
 
 /// One thing to do with a store.
 #[derive(Clone, Debug)]
 pub enum Act {
-    /// Changes that are written together. `None` deletes.
-    Write(Vec<(Vec<u8>, Option<Vec<u8>>)>),
+    /// Changes that are written together.
+    Write(Vec<(Vec<u8>, To)>),
     Compact,
+    /// Time goes by, or somebody sets the clock, back too: so many milliseconds.
+    Clock(i64),
     /// The writer goes and a new one comes.
     Reopen,
     /// From now on another program writes. This one stays open and waits, as `load` does.
@@ -454,15 +549,20 @@ pub enum Act {
     },
 }
 
-pub fn batch_of(changes: &[(Vec<u8>, Option<Vec<u8>>)], model: &mut Model) -> Batch {
+/// The changes for the store, which are carried out in the model at the same time.
+pub fn batch_of(sim: &Sim, changes: &[(Vec<u8>, To)], model: &mut Model) -> Batch {
     let mut batch = Batch::default();
-    for (key, value) in changes {
-        match value {
-            Some(value) => {
-                batch.put(key, value);
-                model.put(key, value);
+    for (key, to) in changes {
+        match to {
+            To::Put(value) => {
+                batch.put(key, value, None);
+                model.put(key, value, None);
             }
-            None => {
+            To::PutFor(value, seconds) => {
+                batch.put(key, value, Some(*seconds));
+                model.put(key, value, Some(sim.now() + seconds * 1000));
+            }
+            To::Del => {
                 batch.del(key);
                 model.del(key);
             }
@@ -479,6 +579,9 @@ pub fn run(sim: &Sim, acts: &[Act], seed: u64) -> Model {
     let mut writer: Option<Writer<'_, Sim>> = None;
     let mut waiting: Option<Writer<'_, Sim>> = None;
     let mut power_next = false;
+    // A `compact` was stopped before its new file was safe. If the power fails, the old file is back,
+    // and with it what had ended. Until the next change.
+    let mut older: Option<Model> = None;
     for act in acts {
         let mut after = model.clone();
         let done: Result<()> = match act {
@@ -488,6 +591,10 @@ pub fn run(sim: &Sim, acts: &[Act], seed: u64) -> Model {
             }
             Act::Swap => {
                 std::mem::swap(&mut writer, &mut waiting);
+                Ok(())
+            }
+            Act::Clock(ms) => {
+                sim.set_clock(sim.now().saturating_add_signed(*ms).max(1));
                 Ok(())
             }
             Act::Trouble {
@@ -501,10 +608,13 @@ pub fn run(sim: &Sim, acts: &[Act], seed: u64) -> Model {
                 Ok(())
             }
             Act::Write(changes) => {
-                let batch = batch_of(changes, &mut after);
+                let batch = batch_of(sim, changes, &mut after);
                 opened(sim, &mut writer).and_then(|w| w.write(&batch))
             }
-            Act::Compact => opened(sim, &mut writer).and_then(|w| w.compact()),
+            Act::Compact => {
+                after.compact(sim.now());
+                opened(sim, &mut writer).and_then(|w| w.compact())
+            }
         };
         match done {
             Ok(()) => {
@@ -515,6 +625,9 @@ pub fn run(sim: &Sim, acts: &[Act], seed: u64) -> Model {
                     }
                 }
                 model = after;
+                if matches!(act, Act::Write(_) | Act::Compact) {
+                    older = None;
+                }
             }
             Err(Error::Damaged(what)) => panic!("nothing was damaged, but it says: {what}"),
             Err(_) => {
@@ -524,12 +637,16 @@ pub fn run(sim: &Sim, acts: &[Act], seed: u64) -> Model {
                     waiting = None;
                 }
                 restart(sim, power_next, &mut dice);
-                let there = Model::read(sim).expect("the store works after a stop");
-                assert!(
-                    there == model || there == after,
-                    "promised {model:?}, was doing {after:?}, there is {there:?}"
-                );
-                model = there;
+                let there = Seen::read(sim).expect("the store works after a stop");
+                if there == after.seen(sim) {
+                    if matches!(act, Act::Compact) && older.is_none() {
+                        older = Some(model);
+                    }
+                    model = after;
+                } else {
+                    let promised = format!("{model:?}, was doing {after:?}");
+                    is_one_of(&there, &mut model, &mut older, sim, &promised);
+                }
                 if dice.below(2) == 0 {
                     // The next programs go on with what the stopped one left, and the power stays.
                     continue;
@@ -537,15 +654,34 @@ pub fn run(sim: &Sim, acts: &[Act], seed: u64) -> Model {
                 // What was shown once stays, also if the power fails now.
                 waiting = None;
                 sim.power_cut(&mut dice);
-                let now = Model::read(sim).expect("the store still works");
-                assert_eq!(now, model, "shown, but gone after the power failed");
+                let now = Seen::read(sim).expect("the store still works");
+                is_one_of(
+                    &now,
+                    &mut model,
+                    &mut older,
+                    sim,
+                    "shown before the power failed",
+                );
             }
         }
     }
     drop((writer, waiting));
     sim.power_cut(&mut dice);
-    assert_eq!(Model::read(sim).expect("the store works at the end"), model);
+    let there = Seen::read(sim).expect("the store works at the end");
+    is_one_of(&there, &mut model, &mut older, sim, "the end");
+    model.check_all_ends(sim);
     model
+}
+
+/// Is `there` what `model` says, or else what `older` says? Then that is the model from now on.
+fn is_one_of(there: &Seen, model: &mut Model, older: &mut Option<Model>, sim: &Sim, what: &str) {
+    if *there == model.seen(sim) {
+        return;
+    }
+    match older.take() {
+        Some(older) if *there == older.seen(sim) => *model = older,
+        older => panic!("{what}: there is {there:?}, not {model:?} or {older:?}"),
+    }
 }
 
 fn restart(sim: &Sim, power: bool, dice: &mut Dice) {

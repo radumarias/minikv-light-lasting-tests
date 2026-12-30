@@ -3,10 +3,10 @@
 use minikv::error::Error;
 use minikv::format::{State, PAGE, STATE_LEN};
 use minikv::store::{self, Writer, DATA, NEW_DATA, NOTE};
-use minikv_testkit::{batch_of, run, Act, Dice, Model, Sim, Trouble};
+use minikv_testkit::{batch_of, run, Act, Dice, Model, Seen, Sim, To, Trouble};
 use proptest::prelude::*;
 
-type Changes = Vec<(Vec<u8>, Option<Vec<u8>>)>;
+type Changes = Vec<(Vec<u8>, To)>;
 
 fn a_key() -> impl Strategy<Value = Vec<u8>> {
     prop_oneof![
@@ -26,7 +26,12 @@ fn changes() -> impl Strategy<Value = Changes> {
     prop::collection::vec(
         (
             a_key(),
-            prop_oneof![3 => a_value().prop_map(Some), 1 => Just(None)],
+            prop_oneof![
+                2 => a_value().prop_map(To::Put),
+                2 => (a_value(), prop_oneof![3 => 1..5u64, 1 => 1..=1_000_000_000u64])
+                    .prop_map(|(value, seconds)| To::PutFor(value, seconds)),
+                1 => Just(To::Del),
+            ],
         ),
         1..5,
     )
@@ -43,6 +48,12 @@ fn act() -> impl Strategy<Value = Act> {
         2 => Just(Act::Compact),
         1 => Just(Act::Reopen),
         2 => Just(Act::Swap),
+        3 => prop_oneof![
+            (-5..6i64).prop_map(|s| s * 1000),
+            -5000..5000i64,
+            any::<i32>().prop_map(|ms| ms.into()),
+        ]
+        .prop_map(Act::Clock),
         4 => (0..14usize, what, any::<usize>(), any::<bool>())
             .prop_map(|(after, what, part, power)| Act::Trouble { after, what, part, power }),
     ]
@@ -51,7 +62,7 @@ fn act() -> impl Strategy<Value = Act> {
 fn everything_says_damaged(sim: &Sim) -> bool {
     let files = sim.all();
     let mut batch = store::Batch::default();
-    batch.put(b"new", b"value");
+    batch.put(b"new", b"value", None);
     let answers = [
         store::get(sim, b"a").map(|_| ()),
         store::get(sim, b"no such key").map(|_| ()),
@@ -82,7 +93,7 @@ fn a_store() -> impl Strategy<Value = (Sim, Model)> {
             acts.push(Act::Reopen);
             let sim = Sim::default();
             let mut model = run(&sim, &acts, seed);
-            let batch = batch_of(&last, &mut model);
+            let batch = batch_of(&sim, &last, &mut model);
             Writer::open(&sim).unwrap().write(&batch).unwrap();
             (sim, model)
         },
@@ -118,7 +129,7 @@ proptest! {
         // The last bytes of a slot changed in just the right way look like a write that was cut off
         // there. Then nothing may be missing.
         let in_slot = at % PAGE as usize <= STATE_LEN && (1..3).contains(&(at / PAGE as usize));
-        let fine = everything_says_damaged(&sim) || (in_slot && Model::read(&sim).unwrap() == model);
+        let fine = everything_says_damaged(&sim) || (in_slot && Seen::read(&sim).unwrap() == model.seen(&sim));
         prop_assert!(fine);
     }
 
@@ -144,9 +155,9 @@ proptest! {
         bytes.copy_within(from..from + len, to);
         let same = bytes == old;
         sim.put(DATA, bytes);
-        prop_assert!(everything_says_damaged(&sim) || Model::read(&sim).unwrap() == model);
+        prop_assert!(everything_says_damaged(&sim) || Seen::read(&sim).unwrap() == model.seen(&sim));
         if same {
-            prop_assert_eq!(Model::read(&sim).unwrap(), model);
+            prop_assert_eq!(Seen::read(&sim).unwrap(), model.seen(&sim));
         }
     }
 
@@ -155,15 +166,15 @@ proptest! {
         // The disk lost one of the last writes, though it said that it was safe.
         let old = sim.read(DATA).unwrap();
         let mut writer = Writer::open(&sim).unwrap();
-        writer.write(&batch_of(&more, &mut Model::default())).unwrap();
-        writer.write(&batch_of(&more, &mut Model::default())).unwrap();
-        let model = Model::read(&sim).unwrap();
+        writer.write(&batch_of(&sim, &more, &mut Model::default())).unwrap();
+        writer.write(&batch_of(&sim, &more, &mut Model::default())).unwrap();
+        let seen = Seen::read(&sim).unwrap();
         let mut bytes = sim.read(DATA).unwrap();
         let range = page * PAGE as usize..((page + 1) * PAGE as usize).min(old.len());
 prop_assert!(bytes[range.clone()] != old[range.clone()]);
         bytes[range.clone()].copy_from_slice(&old[range]);
         sim.put(DATA, bytes);
-        prop_assert!(everything_says_damaged(&sim) || Model::read(&sim).unwrap() == model);
+        prop_assert!(everything_says_damaged(&sim) || Seen::read(&sim).unwrap() == seen);
     }
 }
 
@@ -172,7 +183,13 @@ fn small_store() -> (Sim, Model) {
     let mut model = Model::default();
     let mut writer = Writer::open(&sim).unwrap();
     for i in 0..5u8 {
-        let batch = batch_of(&[(vec![b'a' + i], Some(vec![i; 9]))], &mut model);
+        // Two of the five end by themselves, one of them soon.
+        let to = match i {
+            1 => To::PutFor(vec![i; 9], 1),
+            3 => To::PutFor(vec![i; 9], 1_000_000_000),
+            _ => To::Put(vec![i; 9]),
+        };
+        let batch = batch_of(&sim, &[(vec![b'a' + i], to)], &mut model);
         writer.write(&batch).unwrap();
     }
     (sim, model)
@@ -199,7 +216,10 @@ fn every_single_wrong_bit_is_noticed() {
 #[test]
 fn every_moment_to_stop() {
     let write = |key: &str, value: &str| {
-        Act::Write(vec![(key.into(), Some(value.into())), ("x".into(), None)])
+        Act::Write(vec![
+            (key.into(), To::Put(value.into())),
+            ("x".into(), To::Del),
+        ])
     };
     // Counted once without a stop, then stopped at each step and in each part of a slot.
     let acts = [
@@ -236,7 +256,7 @@ fn every_moment_to_stop() {
 /// before it is whole, though its slot isn't safe, and it must not vanish again.
 #[test]
 fn a_change_that_was_seen_stays_behind_a_failed_sync() {
-    let write = |value: &str| Act::Write(vec![("a".into(), Some(value.into()))]);
+    let write = |value: &str| Act::Write(vec![("a".into(), To::Put(value.into()))]);
     let trouble = |after, what, part, power| Act::Trouble {
         after,
         what,
@@ -264,7 +284,7 @@ fn a_change_that_was_seen_stays_behind_a_failed_sync() {
 /// `get` shows it, so the next line of `load` must not take it away.
 #[test]
 fn a_waiting_writer_keeps_what_a_stopped_one_left() {
-    let write = |value: &str| Act::Write(vec![(value.into(), Some(value.into()))]);
+    let write = |value: &str| Act::Write(vec![(value.into(), To::Put(value.into()))]);
     for after in 0..8 {
         for part in 0..60 {
             let acts = [
@@ -291,7 +311,8 @@ fn what_get_shows_stays_when_the_power_fails() {
         for seed in 0..50 {
             let (sim, _) = small_store();
             let batch = batch_of(
-                &[(b"a".to_vec(), Some(b"new".to_vec()))],
+                &sim,
+                &[(b"a".to_vec(), To::Put(b"new".to_vec()))],
                 &mut Model::default(),
             );
             let mut writer = Writer::open(&sim).unwrap();
@@ -313,10 +334,10 @@ fn a_stopped_compact_is_cleaned_up_by_the_next_change() {
         sim.trouble(after, Trouble::Stop, 5);
         let _ = writer.compact();
         sim.restart();
-        let batch = batch_of(&[(b"a".to_vec(), None)], &mut model);
+        let batch = batch_of(&sim, &[(b"a".to_vec(), To::Del)], &mut model);
         Writer::open(&sim).unwrap().write(&batch).unwrap();
         assert_eq!(sim.read(NEW_DATA), None, "after {after} steps");
-        assert_eq!(Model::read(&sim).unwrap(), model);
+        assert_eq!(Seen::read(&sim).unwrap(), model.seen(&sim));
     }
 }
 
@@ -332,7 +353,7 @@ fn the_data_file_alone_is_enough() {
     let (sim, model) = small_store();
     let copy = Sim::default();
     copy.put(DATA, sim.read(DATA).unwrap());
-    assert_eq!(Model::read(&copy).unwrap(), model);
+    assert_eq!(Seen::read(&copy).unwrap(), model.seen(&copy));
     assert!(copy.exists_note(), "the next writer writes the note again");
 }
 
@@ -358,13 +379,13 @@ fn what_was_cut_off_goes_without_a_trace() {
         let mut bytes = good.clone();
         bytes.extend_from_slice(tail);
         sim.put(DATA, bytes);
-        assert_eq!(Model::read(&sim).unwrap(), model);
+        assert_eq!(Seen::read(&sim).unwrap(), model.seen(&sim));
         let mut writer = Writer::open(&sim).unwrap();
         let mut after = model.clone();
         writer
-            .write(&batch_of(&[(b"z".to_vec(), None)], &mut after))
+            .write(&batch_of(&sim, &[(b"z".to_vec(), To::Del)], &mut after))
             .unwrap();
-        assert_eq!(Model::read(&sim).unwrap(), after);
+        assert_eq!(Seen::read(&sim).unwrap(), after.seen(&sim));
     }
 }
 
@@ -376,7 +397,7 @@ fn a_failed_compact_leaves_nothing_behind() {
     assert!(matches!(writer.compact(), Err(Error::Io(..))));
     sim.restart();
     assert_eq!(sim.read(NEW_DATA), None);
-    assert_eq!(Model::read(&sim).unwrap(), model);
+    assert_eq!(Seen::read(&sim).unwrap(), model.seen(&sim));
 }
 
 #[test]
@@ -385,14 +406,14 @@ fn somebody_else_wrote_meanwhile() {
     let mut one = Writer::open(&sim).unwrap();
     let mut two = Writer::open(&sim).unwrap();
     for i in 0..12u8 {
-        let batch = batch_of(&[(vec![i], Some(vec![i]))], &mut model);
+        let batch = batch_of(&sim, &[(vec![i], To::Put(vec![i]))], &mut model);
         let writer = if i % 3 == 0 { &mut two } else { &mut one };
         writer.refresh().unwrap();
         if i % 5 == 4 {
             writer.compact().unwrap();
         }
         writer.write(&batch).unwrap();
-        assert_eq!(Model::read(&sim).unwrap(), model);
+        assert_eq!(Seen::read(&sim).unwrap(), model.seen(&sim));
     }
 }
 
@@ -403,7 +424,8 @@ fn the_states_of_a_new_store_never_change() {
     let mut writer = Writer::open(&sim).unwrap();
     writer
         .write(&batch_of(
-            &[(b"milk".to_vec(), Some(b"2".to_vec()))],
+            &sim,
+            &[(b"milk".to_vec(), To::Put(b"2".to_vec()))],
             &mut Model::default(),
         ))
         .unwrap();
@@ -419,4 +441,62 @@ fn the_states_of_a_new_store_never_change() {
         .map(|b| format!("{b:02x}"))
         .collect();
     assert_eq!(log, "0301000000000000000000000000000000ee41b1bef7d8abae010400010000006d696c6b32707fd1a0fc42b29d0302000000000000000100000000000000d13205286a3abae9");
+}
+
+/// A key with an end, stored by a store whose clock says 1,000,000 ms.
+#[test]
+fn the_bytes_of_a_key_with_an_end_never_change() {
+    let sim = Sim::default();
+    let change = (b"k".to_vec(), To::PutFor(b"v".to_vec(), 2));
+    let mut writer = Writer::open(&sim).unwrap();
+    let batch = batch_of(&sim, &[change], &mut Model::default());
+    writer.write(&batch).unwrap();
+    let bytes = sim.read(DATA).unwrap();
+    let entry = &bytes[3 * 4096 + 25..][..17];
+    let until = 1_002_000u64.to_le_bytes();
+    assert_eq!(entry, [&[4, 1, 0, 1, 0, 0, 0][..], &until, b"kv"].concat());
+}
+
+/// The clock is asked when the change is written, not when the store is opened: a `load` can wait for
+/// its next line as long as it wants.
+#[test]
+fn the_seconds_count_from_the_write() {
+    let sim = Sim::default();
+    let mut writer = Writer::open(&sim).unwrap();
+    sim.set_clock(5_000_000);
+    let mut model = Model::default();
+    let changes = [(b"a".to_vec(), To::PutFor(b"1".to_vec(), 60))];
+    let batch = batch_of(&sim, &changes, &mut model);
+    writer.write(&batch).unwrap();
+    model.check_all_ends(&sim);
+    sim.set_clock(5_059_999);
+    assert_eq!(store::get(&sim, b"a").unwrap(), Some(b"1".to_vec()));
+    sim.set_clock(5_060_000);
+    assert_eq!(store::get(&sim, b"a").unwrap(), None);
+}
+
+/// What the user asked for: a wrong clock may end a key too early or too late, but an older value
+/// never comes back, and keys without an end are never touched.
+#[test]
+fn an_older_value_never_comes_back() {
+    let sim = Sim::default();
+    let mut writer = Writer::open(&sim).unwrap();
+    let old = [
+        (b"login".to_vec(), To::Put(b"old".to_vec())),
+        (b"stays".to_vec(), To::Put(b"1".to_vec())),
+    ];
+    let mut model = Model::default();
+    writer.write(&batch_of(&sim, &old, &mut model)).unwrap();
+    let new = [(b"login".to_vec(), To::PutFor(b"new".to_vec(), 10))];
+    writer.write(&batch_of(&sim, &new, &mut model)).unwrap();
+    for compact in [false, true] {
+        for clock in [u64::MAX, 0, 1_005_000, 1_010_000, 2_000_000] {
+            sim.set_clock(clock);
+            let login = store::get(&sim, b"login").unwrap();
+            assert_ne!(login, Some(b"old".to_vec()));
+            assert_eq!(login.is_some(), !compact && clock < 1_010_000, "{clock}");
+            assert_eq!(store::get(&sim, b"stays").unwrap(), Some(b"1".to_vec()));
+        }
+        writer.compact().unwrap();
+    }
 }

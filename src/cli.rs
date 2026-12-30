@@ -11,12 +11,16 @@ use crate::store::{self, Batch, Writer};
 
 const PRINTING: &str = "printing the answer";
 
-const USAGE: &str = "minikv <dir> put K V | del K | get K | scan | compact | load
-K has 1 to 1024 bytes, V has 0 to 1000000 bytes.
-load reads lines from stdin: put K V, del K or compact.";
+const USAGE: &str = "minikv <dir> put K V [ttl SECONDS] | del K | get K | scan | compact | load
+K has 1 to 1024 bytes, V has 0 to 1000000 bytes, SECONDS is a whole number from 1 to 1000000000.
+load reads lines from stdin: put K V, put K V ttl SECONDS, del K or compact.";
 
 /// The longest right line for `load`.
-const MAX_LINE: usize = "put ".len() + MAX_KEY + " ".len() + MAX_VALUE;
+const MAX_LINE: usize =
+    "put ".len() + MAX_KEY + " ".len() + MAX_VALUE + TTL.len() + "1000000000".len();
+/// Stands between a value and its seconds.
+const TTL: &[u8] = b" ttl ";
+const MAX_SECONDS: u64 = 1_000_000_000;
 /// `load` writes this much together at most.
 const BATCH_BYTES: usize = 8 << 20;
 const BATCH_LINES: usize = 100_000;
@@ -47,7 +51,13 @@ fn run(args: &[OsString]) -> Result<u8> {
         [b"put", key, value] => {
             sizes_fit(key, value)?;
             let mut batch = Batch::default();
-            batch.put(key, value);
+            batch.put(key, value, None);
+            change(dir, &mut out, |writer| writer.write(&batch))
+        }
+        [b"put", key, value, b"ttl", seconds] => {
+            sizes_fit(key, value)?;
+            let mut batch = Batch::default();
+            batch.put(key, value, Some(parse_seconds(seconds)?));
             change(dir, &mut out, |writer| writer.write(&batch))
         }
         [b"del", key] => {
@@ -104,6 +114,20 @@ fn sizes_fit(key: &[u8], value: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn parse_seconds(digits: &[u8]) -> Result<u64> {
+    let number = std::str::from_utf8(digits)
+        .ok()
+        // A plus sign would be fine for `parse`.
+        .filter(|text| text.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|text| text.parse().ok())
+        .filter(|seconds| (1..=MAX_SECONDS).contains(seconds));
+    number.ok_or_else(|| {
+        Error::Usage(format!(
+            "behind ttl there has to be a whole number of seconds from 1 to {MAX_SECONDS}, in digits"
+        ))
+    })
+}
+
 fn open_or_make(dir: &OsStr) -> Result<RealFolder> {
     RealFolder::open_or_make(dir).doing("opening the folder of the store")
 }
@@ -149,12 +173,17 @@ fn print(out: &mut dyn Write, bytes: &[u8]) -> Result<()> {
 /// A line for `load`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Line<'a> {
-    Put(&'a [u8], &'a [u8]),
+    /// The key, the value, and after how many seconds it ends.
+    Put(&'a [u8], &'a [u8], Option<u64>),
     Del(&'a [u8]),
     Compact,
 }
 
 pub fn parse_line(line: &[u8]) -> Result<Line<'_>> {
+    // `Lines` hands over only the start of such a line, and that may look right.
+    if line.len() > MAX_LINE {
+        return Err(Error::Usage("it is too long".into()));
+    }
     let parsed = if line == b"compact" {
         Line::Compact
     } else if let Some(key) = line.strip_prefix(b"del ") {
@@ -168,14 +197,25 @@ pub fn parse_line(line: &[u8]) -> Result<Line<'_>> {
             return Err(Error::Usage("there is no value behind the key".into()));
         };
         let (key, value) = (&rest[..space], &rest[space + 1..]);
+        let (value, seconds) = split_ttl(value)?;
         sizes_fit(key, value)?;
-        Line::Put(key, value)
+        Line::Put(key, value, seconds)
     } else {
         return Err(Error::Usage(
-            "it is none of: put K V, del K, compact".into(),
+            "it is none of: put K V, put K V ttl SECONDS, del K, compact".into(),
         ));
     };
     Ok(parsed)
+}
+
+/// Takes ` ttl SECONDS` off the end of a value. If the last word behind ` ttl ` is no right number, the
+/// line is wrong: the user rather wants that than a value that stays for ever.
+fn split_ttl(value: &[u8]) -> Result<(&[u8], Option<u64>)> {
+    let last = value.iter().rposition(|&b| b == b' ').map_or(0, |i| i + 1);
+    match value[..last].strip_suffix(TTL) {
+        Some(before) => Ok((before, Some(parse_seconds(&value[last..])?))),
+        None => Ok((value, None)),
+    }
 }
 
 /// Splits the input into lines, and says when it would have to wait for more.
@@ -270,7 +310,7 @@ pub fn load<F: Folder>(folder: &F, input: &mut dyn Read, out: &mut dyn Write) ->
             Next::Line(range) => {
                 number += 1;
                 match parse_line(&lines.buf[range.clone()]) {
-                    Ok(Line::Put(key, value)) => batch.put(key, value),
+                    Ok(Line::Put(key, value, seconds)) => batch.put(key, value, seconds),
                     Ok(Line::Del(key)) => batch.del(key),
                     Ok(Line::Compact) => compact = true,
                     Err(e) => stop = Some(e),

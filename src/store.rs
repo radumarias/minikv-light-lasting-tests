@@ -2,12 +2,16 @@
 //!
 //! Whoever calls this holds the folder's lock. Only a [`Listing`] needs none: nobody may print while
 //! holding the lock, because whoever reads the output may be waiting for the same lock.
+//!
+//! A key that ends by itself stays in the file until `compact`, and is left out of every answer. The
+//! clock is asked as late as possible: waiting for the lock and checking the file can take a while.
+//! The newest change of a key counts also when it has ended, so an older value never comes back.
 
 use std::collections::BTreeMap;
 
 use crate::error::{Doing, Error, Result};
 use crate::folder::{DataFile, Folder};
-use crate::format::{self, Checked, GroupWriter, Place, State, LOG_START, STATE_LEN};
+use crate::format::{self, Checked, GroupWriter, Place, State, Time, LOG_START, STATE_LEN};
 
 /// Everything that was stored.
 pub const DATA: &str = "minikv.data";
@@ -23,6 +27,8 @@ minikv.data. This note is here so that minikv can tell if that file gets lost.
 
 /// Takes a key and its value.
 pub type Take<'a> = &'a mut dyn FnMut(&[u8], &[u8]) -> Result<()>;
+/// Takes a key, its value and when it ends.
+type Add<'a> = &'a mut dyn FnMut(&[u8], &[u8], Option<Time>) -> Result<()>;
 
 /// Opens the data file. `None` if no store was ever made here.
 fn open_data<F: Folder>(folder: &F, write: bool) -> Result<Option<F::File>> {
@@ -42,11 +48,12 @@ pub fn get<F: Folder>(folder: &F, key: &[u8]) -> Result<Option<Vec<u8>>> {
     let mut found = None;
     format::check(&file, &mut |change| {
         if change.key == key {
-            found = change.value.map(<[u8]>::to_vec);
+            found = change.value.map(|value| (value.to_vec(), change.place));
         }
     })?;
     make_safe(&file)?;
-    Ok(found)
+    let now = folder.now();
+    Ok(found.and_then(|(value, place)| (!place.has_ended(now)).then_some(value)))
 }
 
 /// The whole store as it was at one moment. What it points at never changes any more: writers only add
@@ -61,8 +68,9 @@ pub fn list<F: Folder>(folder: &F) -> Result<Option<Listing<F::File>>> {
     let Some(file) = open_data(folder, false)? else {
         return Ok(None);
     };
-    let (_, places) = check_and_list(&file)?;
+    let (_, mut places) = check_and_list(&file)?;
     make_safe(&file)?;
+    leave_out_ended(&mut places, folder.now());
     Ok(Some(Listing { file, places }))
 }
 
@@ -88,7 +96,11 @@ fn make_safe<D: DataFile>(file: &D) -> Result<()> {
     }
 }
 
-/// Where the value of each key is.
+fn leave_out_ended(places: &mut BTreeMap<Vec<u8>, Place>, now: Time) {
+    places.retain(|_, place| !place.has_ended(now));
+}
+
+/// Where the newest value of each key is, also if it has ended.
 fn check_and_list<D: DataFile>(file: &D) -> Result<(Checked, BTreeMap<Vec<u8>, Place>)> {
     let mut places = BTreeMap::new();
     let checked = format::check(file, &mut |change| {
@@ -115,19 +127,36 @@ pub struct Writer<'f, F: Folder> {
 /// Changes that will be written together.
 #[derive(Default)]
 pub struct Batch {
-    changes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    changes: Vec<BatchChange>,
     bytes: usize,
 }
 
+struct BatchChange {
+    key: Vec<u8>,
+    /// `None` takes the key away.
+    value: Option<Vec<u8>>,
+    /// The key ends this many seconds after it is written.
+    seconds: Option<u64>,
+}
+
 impl Batch {
-    pub fn put(&mut self, key: &[u8], value: &[u8]) {
+    /// With `seconds`, the key ends that long after it is written.
+    pub fn put(&mut self, key: &[u8], value: &[u8], seconds: Option<u64>) {
         self.bytes += key.len() + value.len();
-        self.changes.push((key.to_vec(), Some(value.to_vec())));
+        self.changes.push(BatchChange {
+            key: key.to_vec(),
+            value: Some(value.to_vec()),
+            seconds,
+        });
     }
 
     pub fn del(&mut self, key: &[u8]) {
         self.bytes += key.len();
-        self.changes.push((key.to_vec(), None));
+        self.changes.push(BatchChange {
+            key: key.to_vec(),
+            value: None,
+            seconds: None,
+        });
     }
 
     pub fn len(&self) -> usize {
@@ -207,8 +236,12 @@ impl<'f, F: Folder> Writer<'f, F> {
         self.settle().doing("writing to the store")?;
         let before = self.checked.state;
         let mut group = GroupWriter::new(before);
-        for (key, value) in &batch.changes {
-            group.change(key, value.as_deref());
+        let now = self.folder.now();
+        for change in &batch.changes {
+            let until = change
+                .seconds
+                .map(|s| now.saturating_add(s.saturating_mul(1000)));
+            group.change(&change.key, change.value.as_deref(), until);
         }
         let writes = before
             .writes
@@ -279,12 +312,13 @@ impl<'f, F: Folder> Writer<'f, F> {
 
     /// Writes a new file with only what is there now, and puts it in place of the old one.
     pub fn compact(&mut self) -> Result<()> {
-        let (checked, places) = check_and_list(&self.file)?;
+        let (checked, mut places) = check_and_list(&self.file)?;
+        leave_out_ended(&mut places, self.folder.now());
         let old = &self.file;
         let writes = checked.state.writes;
         let (file, checked) = write_data(self.folder, Some(old), writes, &mut |add| {
             for (key, place) in &places {
-                add(key, &format::value_at(old, key, *place)?)?;
+                add(key, &format::value_at(old, key, *place)?, place.until)?;
             }
             Ok(())
         })?;
@@ -309,7 +343,7 @@ fn write_data<F: Folder>(
     folder: &F,
     old: Option<&F::File>,
     writes: u64,
-    fill: &mut dyn FnMut(Take<'_>) -> Result<()>,
+    fill: &mut dyn FnMut(Add<'_>) -> Result<()>,
 ) -> Result<(F::File, Checked)> {
     let made = fill_new_data(folder, old, writes, fill);
     if made.is_err() {
@@ -322,14 +356,14 @@ fn fill_new_data<F: Folder>(
     folder: &F,
     old: Option<&F::File>,
     writes: u64,
-    fill: &mut dyn FnMut(Take<'_>) -> Result<()>,
+    fill: &mut dyn FnMut(Add<'_>) -> Result<()>,
 ) -> Result<(F::File, Checked)> {
     const DOING: &str = "writing a new file for the store";
     let file = folder.create(NEW_DATA, old).doing(DOING)?;
     let mut at = LOG_START;
     let mut group = GroupWriter::new(State::EMPTY);
-    fill(&mut |key, value| {
-        group.change(key, Some(value));
+    fill(&mut |key, value, until| {
+        group.change(key, Some(value), until);
         if group.bytes.len() >= 1 << 20 {
             file.write_at(&group.bytes, at).doing(DOING)?;
             at += group.bytes.len() as u64;

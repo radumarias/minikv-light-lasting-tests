@@ -9,13 +9,18 @@ use minikv::crc;
 use minikv::error::Error;
 use minikv::format::{State, LOG_START, NAME, STATE_LEN};
 use minikv::store::DATA;
-use minikv_testkit::{batch_of, Model, Sim};
+use minikv_testkit::{batch_of, Model, Seen, Sim, To};
 
 #[derive(Arbitrary, Debug)]
 enum Part {
     Put {
         key: Vec<u8>,
         value: Vec<u8>,
+    },
+    PutUntil {
+        key: Vec<u8>,
+        value: Vec<u8>,
+        until: u64,
     },
     Del {
         key: Vec<u8>,
@@ -51,6 +56,15 @@ fuzz_target!(|made: Made| {
                 log.push(1);
                 log.extend_from_slice(&(key.len() as u16).to_le_bytes());
                 log.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                log.extend_from_slice(key);
+                log.extend_from_slice(value);
+                changes += 1;
+            }
+            Part::PutUntil { key, value, until } => {
+                log.push(4);
+                log.extend_from_slice(&(key.len() as u16).to_le_bytes());
+                log.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                log.extend_from_slice(&until.to_le_bytes());
                 log.extend_from_slice(key);
                 log.extend_from_slice(value);
                 changes += 1;
@@ -103,14 +117,19 @@ fuzz_target!(|made: Made| {
 
     let sim = Sim::default();
     sim.put(DATA, file);
-    match Model::read(&sim) {
-        Ok(mut model) => {
-            let batch = batch_of(&[(b"k".to_vec(), Some(b"v".to_vec()))], &mut model);
+    match Seen::read(&sim) {
+        Ok(mut seen) => {
+            let change = (b"k".to_vec(), To::Put(b"v".to_vec()));
+            let batch = batch_of(&sim, &[change], &mut Model::default());
+            seen.writes += 1;
+            seen.pairs.insert(b"k".to_vec(), b"v".to_vec());
+            seen.kept.insert(b"k".to_vec(), b"v".to_vec());
             let mut writer = minikv::store::Writer::open(&sim).unwrap();
             writer.write(&batch).unwrap();
-            assert_eq!(Model::read(&sim).unwrap(), model);
+            assert_eq!(Seen::read(&sim).unwrap(), seen);
             writer.compact().unwrap();
-            assert_eq!(Model::read(&sim).unwrap(), model);
+            seen.kept = seen.pairs.clone();
+            assert_eq!(Seen::read(&sim).unwrap(), seen);
         }
         Err(Error::Damaged(_)) => {}
         Err(e) => panic!("{e}"),
