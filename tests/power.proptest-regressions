@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 805aacf155e80e89cc9b062863763caed5ff0a7e800f826843b4e94e4d71cca5 # shrinks to acts = [Write([([97], Put([]))]), Trouble { after: 5, what: Stop, part: 0, power: false }, Write([([98], Put([0, 0, 0, 0])), ([97], PutFor([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 1))]), Write([([98], Put([])), ([97], Put([])), ([97], Put([]))]), Write([])], seed = 0, small_file = 12313

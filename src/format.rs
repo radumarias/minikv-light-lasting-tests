@@ -20,6 +20,9 @@
 //!
 //! The first group of a file is what the file was made with: nothing, or what `compact` kept.
 //!
+//! A group holds only the last change of each key. Its End counts the others too, so the number of
+//! writes can grow by more than there are changes in the group.
+//!
 //! A `put` whose key ends by itself is an entry of its own kind, which says when that is. Files from
 //! before there was such a kind are right files. A minikv from that time calls a file with such an
 //! entry damaged, and leaves it alone.
@@ -182,8 +185,9 @@ pub struct Change<'a> {
 pub struct Place {
     /// From this time on the key is gone.
     pub until: Option<Time>,
+    /// So many bytes of the file belong to it.
+    pub len: u32,
     at: u64,
-    len: u32,
     check_before: u64,
 }
 
@@ -340,12 +344,9 @@ impl<'f, F: DataFile> LogReader<'f, F> {
             self.from += len;
             self.at += len as u64;
             if let Some((groups, writes)) = end {
-                // The first group is what compact kept: fewer changes than there were writes.
-                let fits = groups == before.groups + 1
-                    && match before.groups {
-                        0 => writes >= changes,
-                        _ => Some(writes) == before.writes.checked_add(changes),
-                    };
+                let least = before.writes.checked_add(changes);
+                let fits =
+                    groups == before.groups + 1 && least.is_some_and(|least| writes >= least);
                 return Ok(fits.then_some(State {
                     groups,
                     writes,

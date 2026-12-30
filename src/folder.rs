@@ -21,6 +21,8 @@ pub trait Folder {
     fn exists(&self, name: &str) -> io::Result<bool>;
     /// A new empty file, in place of an older one. It gets the owner and the rights of `like`.
     fn create(&self, name: &str, like: Option<&Self::File>) -> io::Result<Self::File>;
+    /// Can everybody who could use `old` use `new` as well, as far as we can tell?
+    fn same_access(&self, old: &Self::File, new: &Self::File) -> io::Result<bool>;
     fn rename(&self, from: &str, to: &str) -> io::Result<()>;
     fn remove(&self, name: &str) -> io::Result<()>;
     /// Is `file` still the one with this name?
@@ -31,6 +33,10 @@ pub trait Folder {
     fn sync_parents(&self) -> io::Result<()>;
     /// What the computer's clock says. Somebody may set it, back too.
     fn now(&self) -> Time;
+    /// A data file up to this size is never too big. (The tests set it lower.)
+    fn small_file(&self) -> u64 {
+        1_000_000
+    }
 }
 
 pub trait DataFile {
@@ -126,6 +132,13 @@ impl Folder for RealFolder {
         }
         file.set_permissions(old.permissions())?;
         Ok(file)
+    }
+
+    fn same_access(&self, old: &File, new: &File) -> io::Result<bool> {
+        let (old, new) = (old.metadata()?, new.metadata()?);
+        let (owner, group) = (old.mode() >> 6 & 7, old.mode() >> 3 & 7);
+        // Another owner is no harm if the old one may do the same through the group.
+        Ok(old.gid() == new.gid() && (old.uid() == new.uid() || owner & !group == 0))
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {

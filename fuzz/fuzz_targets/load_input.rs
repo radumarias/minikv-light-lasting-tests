@@ -69,6 +69,9 @@ fuzz_target!(|data: (Vec<u8>, &[u8])| {
     let (mut sizes, input) = data;
     sizes.push(255);
     let sim = Sim::default();
+    // Half of the time, the store makes itself small after nearly every change.
+    let small_file = [1_000_000, 12_400][sizes[0] as usize % 2];
+    sim.set_small_file(small_file);
     let mut model = Model::default();
     let mut answers = String::new();
     let mut code = 0;
@@ -118,6 +121,7 @@ fuzz_target!(|data: (Vec<u8>, &[u8])| {
     let batch = cli::read_batch(&mut pieces);
     if code == 0 && compacts == 0 {
         let sim = Sim::default();
+        sim.set_small_file(small_file);
         let mut writer = Writer::open(&sim).unwrap();
         writer.write(&batch.unwrap()).unwrap();
         assert_eq!(writer.writes(), model.writes);

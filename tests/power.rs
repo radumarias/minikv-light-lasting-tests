@@ -1,7 +1,7 @@
 //! The store on a simulated disk: stops, power cuts, failures and damage, at random moments.
 
 use minikv::error::Error;
-use minikv::format::{State, PAGE, STATE_LEN};
+use minikv::format::{State, LOG_START, PAGE, STATE_LEN};
 use minikv::store::{self, Writer, DATA, NEW_DATA, NOTE};
 use minikv_testkit::{batch_of, run, Act, Dice, Model, Seen, Sim, To, Trouble};
 use proptest::prelude::*;
@@ -85,21 +85,32 @@ fn everything_says_damaged(sim: &Sim) -> bool {
     false
 }
 
+/// With the first two, nearly every change makes the store small by itself.
+fn small_file() -> impl Strategy<Value = u64> {
+    prop::sample::select(vec![LOG_START + 25, LOG_START + 200, 1_000_000])
+}
+
 /// A store in peace, made in some way.
 fn a_store() -> impl Strategy<Value = (Sim, Model)> {
-    (prop::collection::vec(act(), 1..12), changes(), any::<u64>()).prop_map(
-        |(mut acts, mut last, seed)| {
+    (
+        prop::collection::vec(act(), 1..12),
+        changes(),
+        any::<u64>(),
+        small_file(),
+    )
+        .prop_map(|(mut acts, mut last, seed, small_file)| {
             // At the end one more change without trouble, so that nothing is left cut off. It has to
             // change something: see `what_was_cut_off_can_change`.
             last.push((b"a".to_vec(), To::Del));
             acts.push(Act::Reopen);
             let sim = Sim::default();
+            sim.set_small_file(small_file);
             let mut model = run(&sim, &acts, seed);
+            sim.set_small_file(1_000_000);
             let batch = batch_of(&sim, &last, &mut model);
             Writer::open(&sim).unwrap().write(&batch).unwrap();
             (sim, model)
-        },
-    )
+        })
 }
 
 proptest! {
@@ -109,8 +120,11 @@ proptest! {
     fn what_was_promised_survives_any_stop(
         acts in prop::collection::vec(act(), 1..25),
         seed: u64,
+        small_file in small_file(),
     ) {
-        run(&Sim::default(), &acts, seed);
+        let sim = Sim::default();
+        sim.set_small_file(small_file);
+        run(&sim, &acts, seed);
     }
 
     #[test]
@@ -231,9 +245,18 @@ fn every_moment_to_stop() {
         Act::Clock(1000),
         Act::Compact,
         write("a", "3"),
+        // Not counted: here, all is well again.
+        write("c", "4"),
     ];
+    for small_file in [LOG_START + 25, 1_000_000] {
+        every_moment_to_stop_in(&acts, small_file);
+    }
+}
+
+fn every_moment_to_stop_in(acts: &[Act], small_file: u64) {
     let sim = Sim::default();
-    run(&sim, &acts, 0);
+    sim.set_small_file(small_file);
+    run(&sim, &acts[..acts.len() - 1], 0);
     let steps = sim.steps();
     assert!(steps > 15);
     for after in 0..steps {
@@ -246,9 +269,10 @@ fn every_moment_to_stop() {
                         part,
                         power,
                     }];
-                    all.extend(acts.clone());
-                    all.push(write("c", "4"));
-                    run(&Sim::default(), &all, (after * 100 + part) as u64);
+                    all.extend(acts.to_vec());
+                    let sim = Sim::default();
+                    sim.set_small_file(small_file);
+                    run(&sim, &all, (after * 100 + part) as u64);
                 }
             }
         }

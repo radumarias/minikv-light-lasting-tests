@@ -6,12 +6,17 @@
 //! A key that ends by itself stays in the file until `compact`, and is left out of every answer. The
 //! clock is asked as late as possible: waiting for the lock and checking the file can take a while.
 //! The newest change of a key counts also when it has ended, so an older value never comes back.
+//!
+//! After a change, a [`Writer`] looks whether the file has got too big, and then does by itself what
+//! `compact` does. The change is safe by then, in the old file and in the new one. So nothing that
+//! goes wrong there matters to it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
+use crate::crc;
 use crate::error::{Doing, Error, Result};
 use crate::folder::{DataFile, Folder};
-use crate::format::{self, Checked, GroupWriter, Place, State, Time, LOG_START, STATE_LEN};
+use crate::format::{self, Change, Checked, GroupWriter, Place, State, Time, LOG_START, STATE_LEN};
 
 /// Everything that was stored.
 pub const DATA: &str = "minikv.data";
@@ -96,6 +101,18 @@ fn make_safe<D: DataFile>(file: &D) -> Result<()> {
     }
 }
 
+/// The sizes come along if they may be needed.
+fn check_and_measure<F: Folder>(folder: &F, file: &F::File) -> Result<(Checked, Option<Sizes>)> {
+    let big = file.size().doing("reading the store")? > folder.small_file();
+    let mut sizes = big.then(Sizes::default);
+    let checked = format::check(file, &mut |change| {
+        if let Some(sizes) = &mut sizes {
+            sizes.add_change(change);
+        }
+    })?;
+    Ok((checked, sizes))
+}
+
 fn leave_out_ended(places: &mut BTreeMap<Vec<u8>, Place>, now: Time) {
     places.retain(|_, place| !place.has_ended(now));
 }
@@ -115,6 +132,89 @@ fn check_and_list<D: DataFile>(file: &D) -> Result<(Checked, BTreeMap<Vec<u8>, P
     Ok((checked, places))
 }
 
+/// How many bytes of the data file still count. Every command that changes something asks this, so it
+/// has to be quick with a million keys too: a sorted list is much quicker to make than a map. And it is
+/// for this one question only, so a hash stands for a key.
+#[derive(Default)]
+struct Sizes {
+    /// The newest entry of each key up to `looked`, sorted. Behind it, whatever came since then.
+    list: Vec<Size>,
+    looked: usize,
+    /// What `list` up to `looked` came to, before the first time that one of its keys ends.
+    sum: u64,
+    next_end: Time,
+    /// No entry is longer.
+    longest: u32,
+}
+
+struct Size {
+    key_hash: u64,
+    /// 0 if the key was taken away.
+    len: u32,
+    until: Time,
+}
+
+impl Sizes {
+    fn of_file<D: DataFile>(file: &D) -> Result<Sizes> {
+        let mut sizes = Sizes::default();
+        format::check(file, &mut |change| sizes.add_change(change))?;
+        Ok(sizes)
+    }
+
+    fn add_change(&mut self, change: Change<'_>) {
+        let len = change.value.map_or(0, |_| change.place.len);
+        self.add(change.key, len, change.place.until);
+    }
+
+    /// `len` is 0 if the key was taken away.
+    fn add(&mut self, key: &[u8], len: u32, until: Option<Time>) {
+        self.list.push(Size {
+            key_hash: crc::update(crc::START, key),
+            len,
+            until: until.unwrap_or(Time::MAX),
+        });
+        self.longest = self.longest.max(len);
+        // The list must not get much longer than the store has keys.
+        if self.list.len() > 2 * self.looked + 1_000_000 {
+            self.keep_newest();
+        }
+    }
+
+    fn keep_newest(&mut self) {
+        // Entries of one key stay in their order.
+        self.list.sort_by_key(|size| size.key_hash);
+        let mut kept = 0;
+        for i in 0..self.list.len() {
+            let newer = self.list.get(i + 1);
+            if newer.is_some_and(|newer| newer.key_hash == self.list[i].key_hash) {
+                continue;
+            }
+            if self.list[i].len > 0 {
+                self.list.swap(kept, i);
+                kept += 1;
+            }
+        }
+        self.list.truncate(kept);
+        self.looked = kept;
+        self.next_end = 0;
+    }
+
+    /// Do at least `bytes` still count?
+    fn are_at_least(&mut self, bytes: u64, now: Time) -> bool {
+        // Often there is no need to look closely: each new change took away one old entry at most.
+        let gone = (self.list.len() - self.looked) as u64 * self.longest as u64;
+        if now < self.next_end && self.sum.saturating_sub(gone) >= bytes {
+            return true;
+        }
+        self.keep_newest();
+        let there = self.list.iter().filter(|size| now < size.until);
+        (self.sum, self.next_end) = there.fold((0, Time::MAX), |(sum, end), size| {
+            (sum + size.len as u64, end.min(size.until))
+        });
+        self.sum >= bytes
+    }
+}
+
 /// Changes a store. After an error it must not be used any more.
 pub struct Writer<'f, F: Folder> {
     folder: &'f F,
@@ -122,6 +222,10 @@ pub struct Writer<'f, F: Folder> {
     checked: Checked,
     /// Nothing was written through this `Writer` yet.
     fresh: bool,
+    /// Only for a file that isn't small.
+    sizes: Option<Sizes>,
+    /// Making the file small failed. Not once more before it has got this big.
+    try_again_at: u64,
 }
 
 /// Changes that will be written together.
@@ -159,6 +263,22 @@ impl Batch {
         });
     }
 
+    /// The changes without those that a later one replaces.
+    fn last_ones(&self) -> Vec<&BatchChange> {
+        let numbers: HashMap<&[u8], usize> = self
+            .changes
+            .iter()
+            .enumerate()
+            .map(|(i, change)| (&change.key[..], i))
+            .collect();
+        self.changes
+            .iter()
+            .enumerate()
+            .filter(|(i, change)| numbers[&change.key[..]] == *i)
+            .map(|(_, change)| change)
+            .collect()
+    }
+
     pub fn len(&self) -> usize {
         self.changes.len()
     }
@@ -179,7 +299,7 @@ impl<'f, F: Folder> Writer<'f, F> {
             Some(file) => file,
             None => write_data(folder, None, 0, &mut |_| Ok(()))?.0,
         };
-        let checked = format::check(&file, &mut |_| {})?;
+        let (checked, sizes) = check_and_measure(folder, &file)?;
         clean_up(folder);
         if !folder.exists(NOTE).doing("opening the store")? {
             finish_making(folder).doing("making the store")?;
@@ -189,6 +309,8 @@ impl<'f, F: Folder> Writer<'f, F> {
             file,
             checked,
             fresh: true,
+            sizes,
+            try_again_at: 0,
         })
     }
 
@@ -202,9 +324,10 @@ impl<'f, F: Folder> Writer<'f, F> {
         if !self.nothing_changed().doing("reading the store")? {
             let file = open_data(self.folder, true)?
                 .ok_or_else(|| Error::Damaged(format!("the file {DATA} is missing")))?;
-            self.checked = format::check(&file, &mut |_| {})?;
+            (self.checked, self.sizes) = check_and_measure(self.folder, &file)?;
             self.file = file;
             self.fresh = true;
+            self.try_again_at = 0;
         }
         Ok(())
     }
@@ -238,11 +361,19 @@ impl<'f, F: Folder> Writer<'f, F> {
         let before = self.checked.state;
         let mut group = GroupWriter::new(before);
         let now = self.folder.now();
-        for change in &batch.changes {
+        for change in batch.last_ones() {
             let until = change
                 .seconds
                 .map(|s| now.saturating_add(s.saturating_mul(1000)));
+            let from = group.bytes.len();
             group.change(&change.key, change.value.as_deref(), until);
+            if let Some(sizes) = &mut self.sizes {
+                let len = change
+                    .value
+                    .as_ref()
+                    .map_or(0, |_| group.bytes.len() - from);
+                sizes.add(&change.key, len as u32, until);
+            }
         }
         let writes = before
             .writes
@@ -268,6 +399,27 @@ impl<'f, F: Folder> Writer<'f, F> {
             before,
             unfinished: false,
         };
+        // The change is made. If this fails, a later one tries again.
+        let _ = self.make_small_if_too_big();
+        Ok(())
+    }
+
+    /// Too big is: more than four times what still counts, and a bit.
+    fn make_small_if_too_big(&mut self) -> Result<()> {
+        let (end, small) = (self.checked.state.end, self.folder.small_file());
+        if end <= small || end < self.try_again_at {
+            return Ok(());
+        }
+        if self.sizes.is_none() {
+            self.sizes = Some(Sizes::of_file(&self.file)?);
+        }
+        let sizes = self.sizes.as_mut().unwrap();
+        if sizes.are_at_least((end - small).div_ceil(4), self.folder.now()) {
+            return Ok(());
+        }
+        self.try_again_at = end + end / 4;
+        self.rewrite(true)?;
+        self.try_again_at = 0;
         Ok(())
     }
 
@@ -313,21 +465,30 @@ impl<'f, F: Folder> Writer<'f, F> {
 
     /// Writes a new file with only what is there now, and puts it in place of the old one.
     pub fn compact(&mut self) -> Result<()> {
+        self.rewrite(false)
+    }
+
+    /// `by_itself`: nobody said `compact`, so nobody may lose their access to the file.
+    fn rewrite(&mut self, by_itself: bool) -> Result<()> {
         let (checked, mut places) = check_and_list(&self.file)?;
         leave_out_ended(&mut places, self.folder.now());
         let old = &self.file;
         let writes = checked.state.writes;
-        let (file, checked) = write_data(self.folder, Some(old), writes, &mut |add| {
+        let like = Some(Like {
+            file: old,
+            same_access: by_itself,
+        });
+        let (file, checked) = write_data(self.folder, like, writes, &mut |add| {
             for (key, place) in &places {
                 add(key, &format::value_at(old, key, *place)?, place.until)?;
             }
             Ok(())
         })?;
-        self.folder.sync().doing("compacting the store")?;
         self.checked = checked;
         self.file = file;
         self.fresh = true;
-        Ok(())
+        self.sizes = None;
+        self.folder.sync().doing("compacting the store")
     }
 }
 
@@ -338,11 +499,18 @@ fn clean_up<F: Folder>(folder: &F) {
     }
 }
 
+/// The file that a new one comes in place of. The new one gets the same rights, and the same owner as
+/// far as we may do that.
+struct Like<'a, D> {
+    file: &'a D,
+    /// Rather fail than take the access away from somebody.
+    same_access: bool,
+}
+
 /// Makes a whole data file under another name, and gives it its name when it is safe and checks out.
-/// It belongs to the same user as `old` and has the same rights.
 fn write_data<F: Folder>(
     folder: &F,
-    old: Option<&F::File>,
+    old: Option<Like<'_, F::File>>,
     writes: u64,
     fill: &mut dyn FnMut(Add<'_>) -> Result<()>,
 ) -> Result<(F::File, Checked)> {
@@ -355,12 +523,19 @@ fn write_data<F: Folder>(
 
 fn fill_new_data<F: Folder>(
     folder: &F,
-    old: Option<&F::File>,
+    old: Option<Like<'_, F::File>>,
     writes: u64,
     fill: &mut dyn FnMut(Add<'_>) -> Result<()>,
 ) -> Result<(F::File, Checked)> {
     const DOING: &str = "writing a new file for the store";
-    let file = folder.create(NEW_DATA, old).doing(DOING)?;
+    let file = folder
+        .create(NEW_DATA, old.as_ref().map(|old| old.file))
+        .doing(DOING)?;
+    if let Some(old) = old.filter(|old| old.same_access) {
+        if !folder.same_access(old.file, &file).doing(DOING)? {
+            return Err(std::io::ErrorKind::PermissionDenied.into()).doing(DOING);
+        }
+    }
     let mut at = LOG_START;
     let mut group = GroupWriter::new(State::EMPTY);
     fill(&mut |key, value, until| {

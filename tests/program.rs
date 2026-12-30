@@ -8,6 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -480,13 +481,14 @@ fn a_file_where_the_folder_should_be() {
 #[test]
 fn compact_makes_the_file_small() {
     let shop = shop();
-    let lines: String = (0..20_000)
-        .map(|i| format!("put k{} {i}\n", i % 10))
-        .collect();
-    assert_eq!(shop.load(lines.as_bytes()).0, 0);
+    // Not so much that the store makes itself small.
+    let puts: String = (0..15_000).map(|i| format!("put k{i} {i}\n")).collect();
+    let dels: String = (10..15_000).map(|i| format!("del k{i}\n")).collect();
+    assert_eq!(shop.load(puts.as_bytes()).0, 0);
+    assert_eq!(shop.load(dels.as_bytes()).0, 0);
     let before = fs::metadata(shop.data()).unwrap().len();
     let list = shop.say("scan");
-    assert_eq!(shop.say("compact"), ok("ok 20000\n"));
+    assert_eq!(shop.say("compact"), ok("ok 29990\n"));
     let after = fs::metadata(shop.data()).unwrap().len();
     assert!(before > 400_000 && after < 14_000, "{before} to {after}");
     assert_eq!(shop.say("scan"), list);
@@ -760,7 +762,7 @@ fn the_last_put_says_when_a_key_ends() {
     // What has ended takes no more room.
     let before = fs::metadata(shop.data()).unwrap().len();
     assert_eq!(shop.say("compact"), ok("ok 6\n"));
-    assert!(fs::metadata(shop.data()).unwrap().len() < before - 100);
+    assert!(fs::metadata(shop.data()).unwrap().len() < before);
     assert_eq!(shop.say("scan"), left);
     assert!(!fs::read(shop.data()).unwrap().contains(&b'b'));
 }
@@ -1014,4 +1016,182 @@ fn a_batch_on_a_full_disk() {
     assert_eq!(answer(out), (3, vec![]));
     assert_eq!(shop.say("scan"), ok("a\t1\n"));
     assert_eq!(shop.say("put b 2"), ok("ok 2\n"));
+}
+
+/// The bytes of all files in the folder.
+fn folder_size(shop: &Shop) -> u64 {
+    let files = fs::read_dir(&shop.dir).into_iter().flatten().flatten();
+    // One may be gone before we ask for its size.
+    files
+        .filter_map(|f| f.metadata().ok())
+        .map(|m| m.len())
+        .sum()
+}
+
+/// How big does the folder get while `work` runs?
+fn biggest_while(shop: &Shop, work: impl FnOnce()) -> u64 {
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let mut biggest = 0;
+            while !done.load(Ordering::Relaxed) {
+                biggest = biggest.max(folder_size(shop));
+                thread::sleep(Duration::from_micros(200));
+            }
+            biggest
+        });
+        work();
+        done.store(true, Ordering::Relaxed);
+        watcher.join().unwrap()
+    })
+}
+
+/// The user's example: the same 1 MB is overwritten all day long, and nobody says `compact`.
+#[test]
+fn the_folder_stays_small_by_itself() {
+    let value = |round: usize| format!("{round}-{}", "x".repeat(100_000));
+    let lines = |round: usize| -> String {
+        let value = value(round);
+        (0..10).map(|k| format!("put key{k} {value}\n")).collect()
+    };
+    let list = |round: usize| -> String {
+        let value = value(round);
+        (0..10).map(|k| format!("key{k}\t{value}\n")).collect()
+    };
+
+    let shop = shop();
+    let biggest = biggest_while(&shop, || {
+        for i in 0..200 {
+            let put = shop.say(&format!("put key{} {}", i % 10, value(i / 10)));
+            assert_eq!(put, ok(&format!("ok {}\n", i + 1)));
+        }
+    });
+    assert!(biggest < 8_000_000, "put: {biggest}");
+    assert!(shop.say("scan") == ok(&list(19)));
+
+    let biggest = biggest_while(&shop, || {
+        for round in 20..40 {
+            let answer = ok(&format!("ok {}\n", round * 10 + 10));
+            assert_eq!(shop.batch(lines(round).as_bytes()), answer);
+        }
+        // Each key thirty times in one batch.
+        let all: String = (40..70).map(lines).collect();
+        assert_eq!(shop.batch(all.as_bytes()), ok("ok 700\n"));
+    });
+    assert!(biggest < 8_000_000, "batch: {biggest}");
+    assert!(shop.say("scan") == ok(&list(69)));
+
+    let biggest = biggest_while(&shop, || {
+        let all: String = (70..130).map(lines).collect();
+        assert_eq!(shop.load(all.as_bytes()), (0, oks(701..=1300).into()));
+    });
+    assert!(biggest < 8_000_000, "load: {biggest}");
+    assert!(shop.say("scan") == ok(&list(129)));
+
+    // When nearly nothing is left, the next change makes it nearly nothing.
+    for k in 0..10 {
+        shop.say(&format!("del key{k}"));
+    }
+    assert!(folder_size(&shop) < 1_100_000);
+    assert_eq!(shop.say("put a 1"), ok("ok 1311\n"));
+    assert_eq!(shop.say("scan"), ok("a\t1\n"));
+}
+
+#[test]
+fn small_values_and_ended_keys_make_no_big_folder_either() {
+    let shop = shop();
+    let lines: String = (0..600_000)
+        .map(|i| format!("put key{} {i}\n", i % 100))
+        .collect();
+    let biggest = biggest_while(&shop, || {
+        assert_eq!(shop.load(lines.as_bytes()).0, 0);
+        assert_eq!(shop.batch(lines.as_bytes()), ok("ok 1200000\n"));
+    });
+    assert!(biggest < 2_000_000, "{biggest}");
+
+    let value = "x".repeat(900_000);
+    let lines: String = (0..5)
+        .map(|i| format!("put key{i} {value} ttl 1\n"))
+        .collect();
+    assert_eq!(shop.batch(lines.as_bytes()), ok("ok 1200005\n"));
+    wait_for_change(&0, || shop.say("get key4").0);
+    // Reading changes nothing in the files.
+    assert_eq!(shop.say("scan").1.lines().count(), 95);
+    assert!(folder_size(&shop) > 4_500_000);
+    assert_eq!(shop.say("put key0 1"), ok("ok 1200006\n"));
+    assert!(folder_size(&shop) < 100_000);
+    assert_eq!(shop.say("scan").1.lines().count(), 96);
+}
+
+/// Only a store with much that doesn't count is written anew.
+#[test]
+fn a_big_store_is_left_alone() {
+    let shop = shop();
+    let value = "x".repeat(1000);
+    let lines: String = (0..3000).map(|i| format!("put key{i} {value}\n")).collect();
+    let inode = || std::os::unix::fs::MetadataExt::ino(&fs::metadata(shop.data()).unwrap());
+    assert_eq!(shop.load(lines.as_bytes()).0, 0);
+    let first = inode();
+    for _ in 0..3 {
+        assert_eq!(shop.load(lines.as_bytes()).0, 0);
+        assert_eq!(inode(), first);
+    }
+    assert_eq!(shop.load(lines.as_bytes()).0, 0);
+    assert_ne!(inode(), first);
+}
+
+/// If the store can't be made small, the change is made all the same, and nobody hears of it.
+#[test]
+fn trouble_with_making_it_small_is_no_trouble() {
+    let shop = shop();
+    let line = |i: usize| format!("put a {i}-{}\n", "x".repeat(500_000));
+    let last = |i: usize| ok(&line(i).replace("put a ", ""));
+    shop.batch(line(1).as_bytes());
+    // Something in the way of the new file, which nobody can remove.
+    let in_the_way = shop.dir.join("minikv.data.new");
+    fs::create_dir(&in_the_way).unwrap();
+    fs::write(in_the_way.join("mine"), "mine").unwrap();
+    for i in 2..12 {
+        assert_eq!(shop.batch(line(i).as_bytes()), ok(&format!("ok {i}\n")));
+    }
+    let lines: String = (12..30).map(line).collect();
+    assert_eq!(shop.load(lines.as_bytes()), (0, oks(12..=29).into()));
+    assert!(shop.say("get a") == last(29));
+    assert!(folder_size(&shop) > 5_000_000);
+    assert_eq!(shop.say("compact"), (3, "".into()));
+    assert_eq!(fs::read(in_the_way.join("mine")).unwrap(), b"mine");
+    fs::remove_file(in_the_way.join("mine")).unwrap();
+    fs::remove_dir(&in_the_way).unwrap();
+    assert_eq!(shop.batch(line(30).as_bytes()), ok("ok 30\n"));
+    assert!(folder_size(&shop) < 600_000);
+    assert!(shop.say("get a") == last(30));
+}
+
+/// A change by somebody else may replace the file only if the owner keeps their access to it.
+#[test]
+fn nobody_loses_the_access_to_the_file() {
+    use minikv::folder::{Folder, RealFolder};
+    let temp = tempfile::tempdir().unwrap();
+    let folder = RealFolder::open(temp.path().as_os_str()).unwrap().unwrap();
+    let file = |name: &str, mode| {
+        let path = temp.path().join(name);
+        let file = fs::File::create(&path).unwrap();
+        file.set_permissions(fs::Permissions::from_mode(mode))
+            .unwrap();
+        (path, file)
+    };
+    let (_, new) = file("new", 0o600);
+    let (path, old) = file("old", 0o600);
+    assert!(folder.same_access(&old, &new).unwrap());
+    if std::os::unix::fs::chown(&path, Some(12345), None).is_err() {
+        eprintln!("only root can test the rest");
+        return;
+    }
+    for (mode, same) in [(0o600, false), (0o640, false), (0o660, true), (0o666, true)] {
+        old.set_permissions(fs::Permissions::from_mode(mode))
+            .unwrap();
+        assert_eq!(folder.same_access(&old, &new).unwrap(), same, "{mode:o}");
+    }
+    std::os::unix::fs::chown(&path, Some(12345), Some(12345)).unwrap();
+    assert!(!folder.same_access(&old, &new).unwrap());
 }

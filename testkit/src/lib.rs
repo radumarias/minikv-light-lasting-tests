@@ -103,8 +103,11 @@ struct World {
     trouble: Option<(usize, Trouble, usize)>,
     stopped: bool,
     full: bool,
+    /// Something went wrong since the last start.
+    hit: bool,
     steps: usize,
     clock: Time,
+    small_file: u64,
 }
 
 enum Step {
@@ -125,6 +128,7 @@ impl World {
             } else {
                 let (trouble, part) = (*trouble, *part);
                 self.trouble = None;
+                self.hit = true;
                 match trouble {
                     Trouble::Stop => self.stopped = true,
                     Trouble::Fail => {}
@@ -164,6 +168,7 @@ impl Default for Sim {
     fn default() -> Self {
         let sim = Sim(Default::default());
         sim.set_clock(1_000_000);
+        sim.set_small_file(1_000_000);
         sim
     }
 }
@@ -189,11 +194,26 @@ impl Sim {
         let mut w = self.0.borrow_mut();
         w.stopped = false;
         w.full = false;
+        w.hit = false;
         w.trouble = None;
     }
 
     pub fn set_clock(&self, now: Time) {
         self.0.borrow_mut().clock = now;
+    }
+
+    /// From this size on, a file can be too big.
+    pub fn set_small_file(&self, size: u64) {
+        self.0.borrow_mut().small_file = size;
+    }
+
+    pub fn had_trouble(&self) -> bool {
+        self.0.borrow().hit
+    }
+
+    /// Another number means that the data file was replaced.
+    pub fn data_file(&self) -> Option<usize> {
+        self.0.borrow().seen.get(store::DATA).copied()
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -242,11 +262,19 @@ impl Sim {
         self.restart();
     }
 
-    /// Would anything that was stored be missing if the power failed now?
-    pub fn anything_waits(&self) -> bool {
+    /// Would the data file be another one if the power failed now?
+    pub fn name_waits(&self) -> bool {
         let w = self.0.borrow();
-        let node = w.seen.get(store::DATA);
-        node != w.safe.get(store::DATA) || node.is_some_and(|&n| !w.nodes[n].waiting.is_empty())
+        w.seen.get(store::DATA) != w.safe.get(store::DATA)
+    }
+
+    /// Would the data file, or the one that is there after the power failed, miss any bytes?
+    pub fn bytes_wait(&self) -> bool {
+        let w = self.0.borrow();
+        [&w.seen, &w.safe]
+            .iter()
+            .filter_map(|names| names.get(store::DATA))
+            .any(|&n| !w.nodes[n].waiting.is_empty())
     }
 
     pub fn read(&self, name: &str) -> Option<Vec<u8>> {
@@ -348,6 +376,14 @@ impl Folder for Sim {
 
     fn now(&self) -> Time {
         self.0.borrow().clock
+    }
+
+    fn small_file(&self) -> u64 {
+        self.0.borrow().small_file
+    }
+
+    fn same_access(&self, _old: &SimFile, _new: &SimFile) -> io::Result<bool> {
+        Ok(true)
     }
 }
 
@@ -459,6 +495,19 @@ impl Model {
             pairs: self.pairs_at(folder.now()),
             kept: self.pairs_at(0),
         }
+    }
+
+    /// After a change, the file has at most four times what is in the store, and a bit.
+    fn check_size(&self, folder: &Sim) {
+        let there = self
+            .pairs
+            .iter()
+            .filter(|(_, (_, until))| until.is_none_or(|until| folder.now() < until));
+        let bytes: usize = there
+            .map(|(key, (value, until))| 15 + 8 * until.iter().len() + key.len() + value.len())
+            .sum();
+        let size = folder.read(store::DATA).unwrap().len() as u64;
+        assert!(size <= folder.small_file() + 4 * bytes as u64, "too big");
     }
 
     /// Moves the clock to each moment at which a key ends, and just before it.
@@ -579,11 +628,13 @@ pub fn run(sim: &Sim, acts: &[Act], seed: u64) -> Model {
     let mut writer: Option<Writer<'_, Sim>> = None;
     let mut waiting: Option<Writer<'_, Sim>> = None;
     let mut power_next = false;
-    // A `compact` was stopped before its new file was safe. If the power fails, the old file is back,
-    // and with it what had ended. Until the next change.
+    // A new file is there, but its name isn't safe yet. If the power fails, the old file is back, and
+    // with it what had ended. Until the next change.
     let mut older: Option<Model> = None;
     for act in acts {
         let mut after = model.clone();
+        // The store was made small after a change, without being told.
+        let mut by_itself = false;
         let done: Result<()> = match act {
             Act::Reopen => {
                 writer = None;
@@ -609,30 +660,41 @@ pub fn run(sim: &Sim, acts: &[Act], seed: u64) -> Model {
             }
             Act::Write(changes) => {
                 let batch = batch_of(sim, changes, &mut after);
-                opened(sim, &mut writer).and_then(|w| w.write(&batch))
+                opened(sim, &mut writer).and_then(|w| {
+                    let file = sim.data_file();
+                    w.write(&batch)?;
+                    by_itself = sim.data_file() != file;
+                    Ok(())
+                })
             }
             Act::Compact => {
                 after.compact(sim.now());
                 opened(sim, &mut writer).and_then(|w| w.compact())
             }
         };
-        match done {
+        let failed = match done {
             Ok(()) => {
-                if let Some(writer) = &writer {
-                    if matches!(act, Act::Write(_) | Act::Compact) {
-                        assert_eq!(writer.writes(), after.writes);
-                        assert!(!sim.anything_waits(), "it says ok, but not all is safe");
+                if matches!(act, Act::Write(_) | Act::Compact) {
+                    assert!(!sim.bytes_wait(), "it says ok, but not all is safe");
+                    assert!(by_itself || !sim.name_waits(), "the name isn't safe");
+                    older = None;
+                    if by_itself {
+                        older = sim.name_waits().then(|| after.clone());
+                        after.compact(sim.now());
+                    }
+                    assert_eq!(writer.as_ref().unwrap().writes(), after.writes);
+                    let nothing = matches!(act, Act::Write(changes) if changes.is_empty());
+                    if !nothing && !sim.had_trouble() {
+                        after.check_size(sim);
                     }
                 }
                 model = after;
-                if matches!(act, Act::Write(_) | Act::Compact) {
-                    older = None;
-                }
+                // Then it was making the store small, and the change is safe already.
+                sim.is_stopped()
             }
             Err(Error::Damaged(what)) => panic!("nothing was damaged, but it says: {what}"),
             Err(_) => {
                 // Either the change is there whole, or not at all.
-                writer = None;
                 if power_next {
                     waiting = None;
                 }
@@ -647,23 +709,42 @@ pub fn run(sim: &Sim, acts: &[Act], seed: u64) -> Model {
                     let promised = format!("{model:?}, was doing {after:?}");
                     is_one_of(&there, &mut model, &mut older, sim, &promised);
                 }
-                if dice.below(2) == 0 {
-                    // The next programs go on with what the stopped one left, and the power stays.
-                    continue;
-                }
-                // What was shown once stays, also if the power fails now.
-                waiting = None;
-                sim.power_cut(&mut dice);
-                let now = Seen::read(sim).expect("the store still works");
-                is_one_of(
-                    &now,
-                    &mut model,
-                    &mut older,
-                    sim,
-                    "shown before the power failed",
-                );
+                true
             }
+        };
+        if !failed {
+            continue;
         }
+        writer = None;
+        if sim.is_stopped() {
+            if power_next {
+                waiting = None;
+            }
+            restart(sim, power_next, &mut dice);
+            let there = Seen::read(sim).expect("the store works after a stop");
+            is_one_of(
+                &there,
+                &mut model,
+                &mut older,
+                sim,
+                "stopped after the change",
+            );
+        }
+        if dice.below(2) == 0 {
+            // The next programs go on with what the stopped one left, and the power stays.
+            continue;
+        }
+        // What was shown once stays, also if the power fails now.
+        waiting = None;
+        sim.power_cut(&mut dice);
+        let now = Seen::read(sim).expect("the store still works");
+        is_one_of(
+            &now,
+            &mut model,
+            &mut older,
+            sim,
+            "shown before the power failed",
+        );
     }
     drop((writer, waiting));
     sim.power_cut(&mut dice);
