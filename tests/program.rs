@@ -753,10 +753,11 @@ fn a_key_that_ends_by_itself() {
 #[test]
 fn the_last_put_says_when_a_key_ends() {
     let shop = shop();
-    let input = b"put a 1 ttl 1\nput a 2\nput b 1\nput b 2 ttl 1\nput c 1 ttl 1\nput c 2 ttl 900\n";
+    let input =
+        b"put a 1 ttl 1\nput a 2\nput bread 1\nput bread 2 ttl 1\nput c 1 ttl 1\nput c 2 ttl 900\n";
     assert_eq!(shop.load(input), (0, oks(1..=6).into()));
     let first = shop.say("scan");
-    assert_eq!(first, ok("a\t2\nb\t2\nc\t2\n"));
+    assert_eq!(first, ok("a\t2\nbread\t2\nc\t2\n"));
     let left = ok("a\t2\nc\t2\n");
     assert_eq!(wait_for_change(&first, || shop.say("scan")).0, left);
     // What has ended takes no more room.
@@ -764,7 +765,9 @@ fn the_last_put_says_when_a_key_ends() {
     assert_eq!(shop.say("compact"), ok("ok 6\n"));
     assert!(fs::metadata(shop.data()).unwrap().len() < before);
     assert_eq!(shop.say("scan"), left);
-    assert!(!fs::read(shop.data()).unwrap().contains(&b'b'));
+    // One letter alone could be part of a checksum.
+    let bytes = fs::read(shop.data()).unwrap();
+    assert!(!bytes.windows(5).any(|part| part == b"bread"));
 }
 
 #[test]
