@@ -34,6 +34,8 @@ fn act() -> impl Strategy<Value = GroupAct> {
         ),
         2 => (node.clone(), prop_oneof![Just(0u16), Just(300), Just(1000), Just(1900), Just(3000)])
             .prop_map(|(node, time)| GroupAct::Disk { node, time }),
+        2 => (node.clone(), -3000..3000i16)
+            .prop_map(|(node, ahead)| GroupAct::Clock { node, ahead }),
         1 => node.prop_map(GroupAct::Lose),
     ]
 }
@@ -67,7 +69,7 @@ proptest! {
 }
 
 fn put(key: &str, value: &str) -> Vec<Op> {
-    vec![Op::Put(key.into(), value.into())]
+    vec![Op::Put(key.into(), value.into(), None)]
 }
 
 fn get(key: &str) -> Vec<Op> {
@@ -405,7 +407,7 @@ fn many_keys_and_a_write_that_is_not_settled() {
         // While these become settled, the next one is in the list already.
         group.run(1000);
         group.slow = 300;
-        let many = (0..100).map(|i| Op::Put(format!("k{i}").into(), b"1".to_vec()));
+        let many = (0..100).map(|i| Op::Put(format!("k{i}").into(), b"1".to_vec(), None));
         group.ask(leader, many.collect());
         group.run(25);
         let end = group.member(leader).unwrap().journal().last().index;
@@ -476,6 +478,148 @@ fn nothing_but_no() {
     assert_eq!(group.member(0).unwrap().journal().last(), last);
     let no = |asked: &&minikv_testkit::group::Asked| matches!(&asked.heard, Some((_, Reply::Answers(a))) if a[..] == [Answer::No]);
     assert!(group.history.all.iter().filter(no).count() > 1000);
+    group.check();
+}
+
+fn put_for(key: &str, value: &str, seconds: u64) -> Vec<Op> {
+    vec![Op::Put(key.into(), value.into(), Some(seconds))]
+}
+
+/// Clocks that differ by up to 6 seconds. As soon as anybody says that the key has ended, it is gone for all
+/// of them, whoever leads then, whatever is restarted, and also if all clocks go back.
+#[test]
+fn a_key_that_has_ended_is_gone_for_everybody() {
+    let mut early = 0;
+    for seed in 0..60 {
+        let mut group = working(3, seed);
+        let ahead = |i: u64| (seed * 7919 + i * 2741) as i64 % 6000 - 3000;
+        (0..3).for_each(|node| group.set_clock(node, ahead(node as u64)));
+        group.insist(&[0], put_for("lock", "anna", 5));
+        let start = group.now;
+        // Another node leads now and then.
+        let mut turn = 0;
+        let ended = |group: &mut Group, turn: usize| match seed % 2 {
+            0 => group.insist(&[turn % 3], get("lock")) == [Answer::Missing],
+            _ => {
+                let answers = group.insist(&[turn % 3], swap("lock", "bert", "carl"));
+                assert_eq!(answers, [Answer::No]);
+                // That says nothing yet, but this does.
+                group.insist(&[(turn + 1) % 3], get("lock")) == [Answer::Missing]
+            }
+        };
+        while !ended(&mut group, turn) {
+            turn += 1;
+            group.run(100);
+            if turn % 8 == 0 {
+                group.act(&GroupAct::Stand(turn / 8 % 3));
+            }
+        }
+        let time = group.now - start;
+        assert!((1000..12_000).contains(&time), "{time}");
+        early += (time < 5000) as usize;
+        for round in 0..3 {
+            let leader = group.leader().unwrap_or(round);
+            (0..3).for_each(|node| group.set_clock(node, -20_000));
+            group.stop(leader, round % 2 == 0);
+            for node in [(leader + 1) % 3, (leader + 2) % 3] {
+                assert_eq!(group.insist(&[node], get("lock")), [Answer::Missing]);
+                let done = group.insist(&[node], swap("lock", "anna", "bert"));
+                assert_eq!(done, [Answer::No]);
+            }
+            group.start(leader);
+            assert_eq!(group.insist(&[leader], get("lock")), [Answer::Missing]);
+        }
+        group.check();
+    }
+    assert!((5..55).contains(&early), "{early}");
+}
+
+/// The user's example: the lock can be taken over in time, and not afterwards, whichever node is asked.
+#[test]
+fn a_swap_of_a_key_with_an_end() {
+    for seed in 0..30 {
+        let node = seed as usize % 3;
+        let mut group = working(3, seed);
+        group.insist(&[0], put_for("lock", "anna", 30));
+        group.insist(&[0], put_for("other", "anna", 30));
+        group.run(27_000);
+        assert_eq!(group.insist(&[node], get("other")), value("anna"));
+        let done = group.insist(&[node], swap("lock", "anna", "bert"));
+        assert!(matches!(done[..], [Answer::Ok(_)]));
+        group.run(3500);
+        assert_eq!(
+            group.insist(&[node], swap("other", "anna", "bert")),
+            [Answer::No]
+        );
+        assert_eq!(group.insist(&[node], get("other")), [Answer::Missing]);
+        // The new value has no end.
+        group.run(60_000);
+        assert_eq!(group.insist(&[node], get("lock")), value("bert"));
+        group.check();
+    }
+}
+
+/// Lines that are sent together, with ends in between. The last `put` counts.
+#[test]
+fn the_last_put_says_when_a_key_ends() {
+    for seed in 0..20 {
+        let node = seed as usize % 3;
+        let mut group = working(3, seed);
+        group.insist(&[node], put_for("old", "1", 1));
+        group.run(1100);
+        let ops = [
+            put_for("a", "1", 2),
+            put("a", "2"),
+            put("b", "1"),
+            put_for("b", "2", 2),
+            put_for("c", "1", 100),
+            swap("c", "1", "2"),
+            // This one has ended, and nobody has noticed yet.
+            swap("old", "1", "2"),
+            put("old", "3"),
+            swap("old", "3", "4"),
+            put_for("d", "1", 1_000_000_000),
+        ];
+        let answers = group.insist(&[node], ops.concat());
+        let done: Vec<bool> = answers.iter().map(|a| matches!(a, Answer::Ok(_))).collect();
+        let (yes, no) = (true, false);
+        assert_eq!(done, [yes, yes, yes, yes, yes, yes, no, yes, yes, yes]);
+        assert_eq!(group.insist(&[node], get("b")), value("2"));
+        group.run(200_000);
+        for (key, expected) in [("a", "2"), ("c", "2"), ("old", "4"), ("d", "1")] {
+            assert_eq!(group.insist(&[(node + 1) % 3], get(key)), value(expected));
+        }
+        assert_eq!(group.insist(&[node], get("b")), [Answer::Missing]);
+        group.check();
+    }
+}
+
+/// Nobody asks for them any more. They must not stay in the memory of the nodes, and those without an end
+/// stay. That is little work: the disk isn't needed when nothing has ended.
+#[test]
+fn keys_that_have_ended_go_by_themselves() {
+    let mut group = working(3, 3);
+    for part in 0..30 {
+        let ops = (0..100).map(|i| {
+            let seconds = [Some(1), Some(5), None][i % 3];
+            Op::Put(format!("{part}.{i}").into(), b"x".to_vec(), seconds)
+        });
+        group.insist(&[part % 3], ops.collect());
+    }
+    group.run(25_000);
+    let last = group.member(0).unwrap().journal().last();
+    group.insist(&[0], put_for("later", "x", 1000));
+    group.run(1000);
+    for node in 0..3 {
+        // `milk` is there too.
+        assert_eq!(
+            group.member(node).unwrap().journal().keys(),
+            1 + 30 * 33 + 1
+        );
+    }
+    group.run(20_000);
+    let now = group.member(0).unwrap().journal().last();
+    assert_eq!(now.index, last.index + 1);
     group.check();
 }
 
@@ -788,7 +932,7 @@ fn a_slow_disk() {
             }
         }
         let line = |k: usize, n: usize| match k % 2 {
-            0 => Op::Put(format!("k{k}").into(), format!("{k}.{n}").into()),
+            0 => Op::Put(format!("k{k}").into(), format!("{k}.{n}").into(), None),
             _ => Op::Get(b"milk".into()),
         };
         let start = group.history.all.len();
@@ -839,7 +983,7 @@ fn slow_disk_with_one_node_off(disk_time: u64) {
             group.set_disk_time(slow, disk_time);
             group.stop(off, false);
             let line = |k: usize, n: usize| match k % 2 {
-                0 => Op::Put(format!("k{k}").into(), format!("{k}.{n}").into()),
+                0 => Op::Put(format!("k{k}").into(), format!("{k}.{n}").into(), None),
                 _ => Op::Get(b"milk".into()),
             };
             let longest = group.longest_wait(clients, 40_000, line);
@@ -929,7 +1073,7 @@ impl Single {
         let entries = self.member.journal().entries(1, usize::MAX).unwrap();
         let key = |entry: Entry| match entry.what {
             What::Start(_) => None,
-            What::Put(key, _) | What::Del(key) => Some(key),
+            What::Put(key, ..) | What::Del(key) => Some(key),
         };
         entries.into_iter().filter_map(key).collect()
     }
@@ -948,7 +1092,7 @@ fn entries_of_the_leader_before() {
         settled: 0,
         entries: vec![
             entry(1, What::Start(11)),
-            entry(1, What::Put(b"milk".to_vec(), b"wrong".to_vec())),
+            entry(1, What::Put(b"milk".to_vec(), b"wrong".to_vec(), None)),
         ],
     };
     node.hear(1, 1, append);
@@ -968,8 +1112,8 @@ fn entries_of_the_leader_before() {
 /// have got `retry` meanwhile and have asked again, so what came later stays behind them, big or small.
 #[test]
 fn lines_that_came_while_the_leader_was_busy() {
-    let big = |key: &str| Op::Put(key.into(), vec![b'x'; 100_000]);
-    let small = |key: &str| Op::Put(key.into(), b"1".to_vec());
+    let big = |key: &str| Op::Put(key.into(), vec![b'x'; 100_000], None);
+    let small = |key: &str| Op::Put(key.into(), b"1".to_vec(), None);
     let mut node = Single::leader();
     node.now = 9000;
     node.forward(1, 6000, 5000, big("a"));
@@ -984,7 +1128,7 @@ fn lines_that_came_while_the_leader_was_busy() {
 /// If something newer was there before it, it was held up on its way, and nobody knows for how long.
 #[test]
 fn a_line_that_was_overtaken() {
-    let line = |key: &str| Op::Put(key.into(), b"1".to_vec());
+    let line = |key: &str| Op::Put(key.into(), b"1".to_vec(), None);
     for by_a_client in [false, true] {
         let mut node = Single::leader();
         node.now = 9000;
@@ -1088,19 +1232,20 @@ fn more_work_than_the_network_can_do_at_once() {
             _ => Op::Put(
                 format!("k{k}").into(),
                 format!("{k}.{n}.{}", "y".repeat(10_000)).into(),
+                None,
             ),
         };
         let longest = group.longest_wait(50, 20_000, line);
         assert!(longest < 9000, "{kind}: {longest}");
         // Whoever has only a small line doesn't have to wait for all of that.
         let small = |k: usize, n: usize| match k {
-            0 => Op::Put(b"small".into(), format!("small{n}").into()),
+            0 => Op::Put(b"small".into(), format!("small{n}").into(), None),
             _ => line(k, n + 10_000),
         };
         let start = group.history.all.len();
         group.longest_wait(50, 10_000, small);
         let done = group.history.all[start..].iter().filter(|asked| {
-            matches!(&asked.ops[0], Op::Put(key, _) if key == b"small") && asked.heard.is_some()
+            matches!(&asked.ops[0], Op::Put(key, ..) if key == b"small") && asked.heard.is_some()
         });
         assert!(done.count() > 10, "{kind}: a small line waits too long");
         group.rate = None;

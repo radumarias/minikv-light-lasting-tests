@@ -56,15 +56,18 @@ pub fn parse(line: &[u8]) -> Result<Op, String> {
                 .and_then(|()| cli::sizes_fit(key, new))
                 .map(|()| Op::Swap(key.into(), old.into(), new.into()))
         }
-        [b'p', b'u', b't', b' ', ..] | [b'd', b'e', b'l', b' ', ..] => cli::parse_line(line)
-            .and_then(|line| match line {
-                Line::Put(key, value, None) => Ok(Op::Put(key.into(), value.into())),
-                Line::Del(key) => Ok(Op::Del(key.into())),
-                _ => Err(crate::error::Error::Usage(
-                    "a node takes no line with a time".into(),
-                )),
-            }),
-        _ => return Err("it is none of: put K V, del K, swap K OLD NEW, get K".into()),
+        [b'p', b'u', b't', b' ', ..] | [b'd', b'e', b'l', b' ', ..] => {
+            cli::parse_line(line).map(|line| match line {
+                Line::Put(key, value, seconds) => Op::Put(key.into(), value.into(), seconds),
+                Line::Del(key) => Op::Del(key.into()),
+                Line::Compact => unreachable!("it starts with something else"),
+            })
+        }
+        _ => {
+            return Err(
+                "it is none of: put K V, put K V ttl SECONDS, del K, swap K OLD NEW, get K".into(),
+            )
+        }
     };
     parsed.map_err(|e| e.to_string())
 }

@@ -7,12 +7,17 @@
 //! already, the old entries from there on are gone.
 //!
 //! The first entry of each term is a mark that its leader sets. It changes nothing in the store.
+//!
+//! A `put` with a time says when its key ends, by the clock of the leader that took it. Nothing here looks at
+//! a clock for that: the key is there until a `del` comes. (See [`member`](super::member).) A minikv from
+//! before there was such a `put` says that a file with one is damaged, and leaves it alone.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::Bound;
 
 use crate::error::{Doing, Error, Result};
 use crate::folder::{DataFile, Folder};
-use crate::format::{self, Change, GroupWriter, LogReader, Name, Place, State};
+use crate::format::{self, Change, GroupWriter, LogReader, Name, Place, State, Time};
 use crate::log::Log;
 use crate::node::message::Op;
 use crate::store::{self, Kind};
@@ -52,15 +57,18 @@ pub struct Entry {
 pub enum What {
     /// The first entry of a term, with the [`Who::id`] of its leader.
     Start(u64),
-    Put(Vec<u8>, Vec<u8>),
+    /// With a time, the key has to end then.
+    Put(Vec<u8>, Vec<u8>, Option<Time>),
     Del(Vec<u8>),
 }
 
 impl What {
-    /// `None` for a `get`. For a `swap`, this is what it does if the old value is right.
-    pub fn of(op: Op) -> Option<What> {
+    /// `None` for a `get`. For a `swap`, this is what it does if the old value is right. `until` is for a
+    /// `put` with a time.
+    pub fn of(op: Op, until: Option<Time>) -> Option<What> {
         match op {
-            Op::Put(key, value) | Op::Swap(key, _, value) => Some(What::Put(key, value)),
+            Op::Put(key, value, seconds) => Some(What::Put(key, value, seconds.and(until))),
+            Op::Swap(key, _, value) => Some(What::Put(key, value, None)),
             Op::Del(key) => Some(What::Del(key)),
             Op::Get(_) => None,
         }
@@ -72,7 +80,7 @@ impl What {
     pub fn key(&self) -> Option<&[u8]> {
         match self {
             What::Start(_) => None,
-            What::Put(key, _) | What::Del(key) => Some(key),
+            What::Put(key, ..) | What::Del(key) => Some(key),
         }
     }
 }
@@ -81,7 +89,7 @@ impl Entry {
     pub fn bytes(&self) -> usize {
         16 + match &self.what {
             What::Start(_) => 8,
-            What::Put(key, value) => key.len() + value.len(),
+            What::Put(key, value, _) => key.len() + value.len(),
             What::Del(key) => key.len(),
         }
     }
@@ -297,6 +305,8 @@ struct Memory {
     /// The entries behind `settled`. `None` changes nothing.
     waiting: VecDeque<Option<(Vec<u8>, Option<Place>)>>,
     places: BTreeMap<Vec<u8>, Place>,
+    /// So many of them have to end.
+    with_end: usize,
     signposts: Vec<Signpost>,
     /// What is still to come in this group, and how far it is settled then.
     runs: VecDeque<Run>,
@@ -326,9 +336,6 @@ impl Memory {
             self.groups += 1;
             self.writes += 1;
             return self.header(header, before);
-        }
-        if change.place.until.is_some() {
-            return Err("an entry of the list has a time");
         }
         let place = change.value.is_some().then_some(change.place);
         self.entry(change.key.to_vec(), place);
@@ -437,11 +444,14 @@ impl Memory {
             self.settled += 1;
             match self.waiting.pop_front().expect("checked by whoever calls") {
                 None => {}
-                Some((key, None)) => {
-                    self.places.remove(&key);
-                }
-                Some((key, Some(place))) => {
-                    self.places.insert(key, place);
+                Some((key, place)) => {
+                    let has_end = |place: Option<Place>| place.is_some_and(|p| p.until.is_some());
+                    self.with_end += has_end(place) as usize;
+                    let old = match place {
+                        Some(place) => self.places.insert(key, place),
+                        None => self.places.remove(&key),
+                    };
+                    self.with_end -= has_end(old) as usize;
                 }
             }
         }
@@ -457,6 +467,7 @@ impl Memory {
 
 /// The file of a node. After an error it must not be used any more.
 pub struct Journal<F: Folder> {
+    folder: F,
     log: Log<F::File>,
     memory: Memory,
     saved_settled: u64,
@@ -544,6 +555,7 @@ impl<F: Folder> Journal<F> {
             .and_then(|()| log.file.sync())
             .doing(OPENING)?;
         Ok(Journal {
+            folder,
             log,
             saved_settled: memory.settled,
             memory,
@@ -582,12 +594,12 @@ impl<F: Folder> Journal<F> {
         group.change(HEADER, Some(&header.to_bytes()), None);
         let mut places = Vec::new();
         for entry in entries {
-            let (key, value) = match &entry.what {
+            let (key, value, until) = match &entry.what {
                 What::Start(_) => continue,
-                What::Put(key, value) => (key, Some(&value[..])),
-                What::Del(key) => (key, None),
+                What::Put(key, value, until) => (key, Some(&value[..]), *until),
+                What::Del(key) => (key, None, None),
             };
-            let place = group.change(key, value, None);
+            let place = group.change(key, value, until);
             places.push((key, value.is_some().then_some(place)));
         }
         let writes = before.writes + 1 + places.len() as u64;
@@ -681,18 +693,67 @@ impl<F: Folder> Journal<F> {
         waiting.filter_map(|(index, change)| Some((index, &change.as_ref()?.0[..])))
     }
 
+    /// Where the value of this key is. That is what the entry `index` says, if it isn't settled yet, or else
+    /// what is settled.
+    fn place(&self, key: &[u8], index: Option<u64>) -> Option<Place> {
+        let memory = &self.memory;
+        match index.and_then(|index| index.checked_sub(memory.settled + 1)) {
+            Some(behind) => memory.waiting.get(behind as usize)?.as_ref()?.1,
+            None => memory.places.get(key).copied(),
+        }
+    }
+
+    /// When does this key have to end? `index` as for [`Journal::is_value`].
+    pub fn until(&self, key: &[u8], index: Option<u64>) -> Option<Time> {
+        self.place(key, index)?.until
+    }
+
+    /// Does one of the entries that aren't settled yet have an end?
+    pub fn unsettled_has_end(&self) -> bool {
+        let mut waiting = self.memory.waiting.iter().flatten();
+        waiting.any(|(_, place)| place.is_some_and(|place| place.until.is_some()))
+    }
+
+    /// Looks at some of the settled keys, from this one on: those that have ended by now, and from where to go
+    /// on the next time. Stops early when the ended ones have more bytes than `enough`.
+    pub fn ended(
+        &self,
+        from: &[u8],
+        look: usize,
+        enough: usize,
+        now: Time,
+    ) -> (Vec<Vec<u8>>, Vec<u8>) {
+        let (mut ended, mut bytes) = (Vec::new(), 0);
+        if self.memory.with_end == 0 {
+            return (ended, Vec::new());
+        }
+        let from = (Bound::Included(from), Bound::Unbounded);
+        for (i, (key, place)) in self.memory.places.range::<[u8], _>(from).enumerate() {
+            if i >= look || bytes > enough {
+                return (ended, key.clone());
+            }
+            if place.has_ended(now) {
+                bytes += key.len();
+                ended.push(key.clone());
+            }
+        }
+        (ended, Vec::new())
+    }
+
+    /// How many settled keys there are.
+    pub fn keys(&self) -> usize {
+        self.memory.places.len()
+    }
+
+    /// What the clock of this computer says.
+    pub fn now(&self) -> Time {
+        self.folder.now()
+    }
+
     /// Does this key have this value? That is what the entry `index` says, if it isn't settled yet, or else
     /// what is settled.
     pub fn is_value(&self, key: &[u8], index: Option<u64>, value: &[u8]) -> Result<bool> {
-        let memory = &self.memory;
-        let place = match index.and_then(|index| index.checked_sub(memory.settled + 1)) {
-            Some(behind) => memory
-                .waiting
-                .get(behind as usize)
-                .and_then(|change| change.as_ref()?.1),
-            None => memory.places.get(key).copied(),
-        };
-        match place {
+        match self.place(key, index) {
             // Most values that are different don't even have the same length.
             Some(place) if place.fits(key, value) => {
                 Ok(value_at::<F>(&self.log.file, key, place)? == value)
@@ -765,7 +826,7 @@ impl Parts {
         } else {
             let key = change.key.to_vec();
             let what = match change.value {
-                Some(value) => What::Put(key, value.to_vec()),
+                Some(value) => What::Put(key, value.to_vec(), change.place.until),
                 None => What::Del(key),
             };
             add(&mut self.next, self.runs[0].term, what);

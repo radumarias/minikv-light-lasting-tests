@@ -3,7 +3,7 @@
 //! On a connection, each message has its length in front (4 bytes) and a checksum (8 bytes).
 
 use crate::crc;
-use crate::format::{MAX_KEY, MAX_VALUE};
+use crate::format::{Time, MAX_KEY, MAX_VALUE};
 use crate::node::journal::{add_block, add_u64s, Bytes, Entry, Pos, What};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,18 +93,21 @@ pub enum Body {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Sent {
     New(Entry),
-    /// The other node passed it on itself, so it has it: which `Forward` it was, and which of its ops.
+    /// The other node passed it on itself, so it has it: which `Forward` it was, and which of its ops. Only
+    /// when the key ends is up to the leader.
     Yours {
         term: u64,
         number: u64,
         op: u32,
+        until: Option<Time>,
     },
 }
 
 /// What a client wants.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
-    Put(Vec<u8>, Vec<u8>),
+    /// With a number, the key ends so many seconds after this is carried out.
+    Put(Vec<u8>, Vec<u8>, Option<u64>),
     Del(Vec<u8>),
     Get(Vec<u8>),
     /// The key, the value that it must have, and the new one.
@@ -114,7 +117,7 @@ pub enum Op {
 impl Op {
     pub fn bytes(&self) -> usize {
         match self {
-            Op::Put(key, value) => key.len() + value.len(),
+            Op::Put(key, value, _) => key.len() + value.len(),
             Op::Del(key) | Op::Get(key) => key.len(),
             Op::Swap(key, old, new) => key.len() + old.len() + new.len(),
         }
@@ -150,6 +153,18 @@ fn add_pos(to: &mut Vec<u8>, pos: Pos) {
     add_u64s(to, &[pos.term, pos.index]);
 }
 
+fn add_option(to: &mut Vec<u8>, number: Option<u64>) {
+    to.push(number.is_some() as u8);
+    add_u64s(to, number.as_slice());
+}
+
+fn option(from: &mut Bytes<'_>) -> Option<Option<u64>> {
+    Some(match from.flag()? {
+        true => Some(from.u64()?),
+        false => None,
+    })
+}
+
 fn add_list<T>(to: &mut Vec<u8>, list: &[T], add: impl Fn(&mut Vec<u8>, &T)) {
     to.extend_from_slice(&(list.len() as u32).to_le_bytes());
     for one in list {
@@ -179,10 +194,11 @@ impl Entry {
                 to.push(0);
                 add_u64s(to, &[*by]);
             }
-            What::Put(key, value) => {
+            What::Put(key, value, until) => {
                 to.push(1);
                 add_block(to, key);
                 add_block(to, value);
+                add_option(to, *until);
             }
             What::Del(key) => {
                 to.push(2);
@@ -195,7 +211,7 @@ impl Entry {
         let term = from.number()?;
         let what = match from.u8()? {
             0 => What::Start(from.u64()?),
-            1 => What::Put(key(from)?, value(from)?),
+            1 => What::Put(key(from)?, value(from)?, option(from)?),
             2 => What::Del(key(from)?),
             _ => return None,
         };
@@ -210,10 +226,16 @@ impl Sent {
                 to.push(0);
                 entry.add_to(to);
             }
-            Sent::Yours { term, number, op } => {
+            Sent::Yours {
+                term,
+                number,
+                op,
+                until,
+            } => {
                 to.push(1);
                 add_u64s(to, &[*term, *number]);
                 to.extend_from_slice(&op.to_le_bytes());
+                add_option(to, *until);
             }
         }
     }
@@ -225,6 +247,7 @@ impl Sent {
                 term: from.number()?,
                 number: from.u64()?,
                 op: from.u32()?,
+                until: option(from)?,
             },
             _ => return None,
         })
@@ -234,10 +257,11 @@ impl Sent {
 impl Op {
     fn add_to(&self, to: &mut Vec<u8>) {
         match self {
-            Op::Put(key, value) => {
+            Op::Put(key, value, seconds) => {
                 to.push(1);
                 add_block(to, key);
                 add_block(to, value);
+                add_option(to, *seconds);
             }
             Op::Del(key) => {
                 to.push(2);
@@ -256,7 +280,7 @@ impl Op {
 
     fn take(from: &mut Bytes<'_>) -> Option<Op> {
         Some(match from.u8()? {
-            1 => Op::Put(key(from)?, value(from)?),
+            1 => Op::Put(key(from)?, value(from)?, option(from)?),
             2 => Op::Del(key(from)?),
             3 => Op::Get(key(from)?),
             4 => Op::Swap(key(from)?, value(from)?, value(from)?),

@@ -67,8 +67,10 @@ fn list_of_node<F: Folder>(folder: &F) -> Result<Option<Listing<F::File>>> {
         let what = "the node of this folder is running: ask it, or stop it first";
         return Err(Error::Refused(what.into()));
     }
-    let places = journal::settled_places::<F>(&file)?;
+    let mut places = journal::settled_places::<F>(&file)?;
     make_safe(&file)?;
+    // The nodes agree on one end for each key. This one doesn't run, so only our clock can tell.
+    leave_out_ended(&mut places, folder.now());
     // The node only adds to its file. It may start while somebody still prints.
     folder.unshare(&file).doing("reading the store")?;
     let value_at = journal::value_at::<F>;

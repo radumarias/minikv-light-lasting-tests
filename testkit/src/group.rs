@@ -2,9 +2,10 @@
 //! clients that write down what they were told. At the end, [`History::check`] compares that with the
 //! list on which the nodes agreed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use minikv::error::Error;
+use minikv::format::Time;
 use minikv::node::journal::{What, NAME};
 use minikv::node::member::{Limits, Member, Out};
 use minikv::node::message::{frame, Answer, Body, Message, Op, Reply, FRAME};
@@ -21,6 +22,8 @@ struct Node {
     /// Its clock is something else than ours, and runs a bit faster or slower.
     clock_from: u64,
     clock_speed: u64,
+    /// The clock that people see is so much ahead, in milliseconds.
+    ahead: i64,
     said: Vec<String>,
     /// Each time it waits for the disk takes so long.
     disk_time: u64,
@@ -54,6 +57,8 @@ struct Letter {
 pub struct Asked {
     pub ops: Vec<Op>,
     pub asked: u64,
+    /// The time of day when it was asked, and when it was heard.
+    pub times: (Time, Time),
     /// `None` if the node died first.
     pub heard: Option<(u64, Reply)>,
 }
@@ -61,6 +66,8 @@ pub struct Asked {
 #[derive(Default)]
 pub struct History {
     pub all: Vec<Asked>,
+    /// The clocks of the nodes were never wrong by more milliseconds than this.
+    pub wrong: u64,
     moment: u64,
 }
 
@@ -123,6 +130,11 @@ pub enum GroupAct {
         part: usize,
         power: bool,
     },
+    /// Somebody sets the clock of this node: so many milliseconds ahead.
+    Clock {
+        node: usize,
+        ahead: i16,
+    },
     /// Each write to the disk takes so long now.
     Disk {
         node: usize,
@@ -141,6 +153,7 @@ impl Group {
             starts: 0,
             clock_from: dice.below(1_000_000) as u64 + 1,
             clock_speed: 980 + dice.below(41) as u64,
+            ahead: 0,
             said: Vec::new(),
             disk_time: 0,
             busy: (0, 0),
@@ -202,6 +215,17 @@ impl Group {
     fn clock(&self, node: usize) -> u64 {
         let node = &self.nodes[node];
         node.clock_from + self.now * node.clock_speed / 1000
+    }
+
+    /// The right time of day.
+    pub fn time(&self) -> Time {
+        1_000_000_000 + self.now
+    }
+
+    /// From now on, the clock of this node is wrong by so many milliseconds.
+    pub fn set_clock(&mut self, node: usize, ahead: i64) {
+        self.nodes[node].ahead = ahead;
+        self.history.wrong = self.history.wrong.max(ahead.unsigned_abs());
     }
 
     pub fn start(&mut self, node: usize) {
@@ -398,6 +422,7 @@ impl Group {
         self.history.all.push(Asked {
             ops: ops.clone(),
             asked: self.history.moment,
+            times: (self.time(), Time::MAX),
             heard: None,
         });
         let now = self.clock(node);
@@ -495,6 +520,8 @@ impl Group {
             .iter()
             .filter(|l| l.to == node && l.to_start == starts);
         heard.extend(coming.filter(|l| l.from_time <= now).map(|l| l.from));
+        let wall = self.time().saturating_add_signed(self.nodes[node].ahead);
+        self.nodes[node].disk.set_clock(wall);
         let syncs = self.nodes[node].disk.syncs();
         let hung = std::mem::take(&mut self.nodes[node].hangs);
         self.nodes[node].busy = (0, 0);
@@ -545,6 +572,7 @@ impl Group {
     fn no_answer(&mut self, node: usize) {
         for (_, place) in self.waiting.extract_if(.., |(n, ..), _| *n == node) {
             self.history.moment += 1;
+            self.history.all[place].times.1 = 1_000_000_000 + self.now;
             self.history.all[place].heard = Some((self.history.moment, Reply::Unknown));
         }
     }
@@ -584,7 +612,9 @@ impl Group {
                         continue;
                     };
                     self.history.moment += 1;
+                    let time = self.time();
                     let asked = &mut self.history.all[place];
+                    asked.times.1 = time;
                     if let Reply::Answers(answers) = &reply {
                         let writes = !asked.ops[0].is_get();
                         assert!(!writes || answers.len() == asked.ops.len());
@@ -655,7 +685,8 @@ impl Group {
                     asked.push(match what {
                         _ if gets => Op::Get(key),
                         0 => Op::Del(key),
-                        1..=3 => Op::Put(key, new),
+                        1 => Op::Put(key, new, None),
+                        2 | 3 => Op::Put(key, new, Some(1 + self.history.all.len() as u64 % 4)),
                         _ => {
                             // What somebody heard last, or what was asked last and may not be there yet.
                             let before = asked.iter().rev().find_map(|op| new_value(op, &key));
@@ -688,6 +719,7 @@ impl Group {
                 }
             }
             GroupAct::Disk { node, time } => self.set_disk_time(node % count, *time as u64),
+            GroupAct::Clock { node, ahead } => self.set_clock(node % count, *ahead as i64),
             GroupAct::Way { from, to, works } => self.set_way(from % count, to % count, *works),
             GroupAct::Alone(node) => self.alone(node % count),
             GroupAct::AllWays => self.all_ways(),
@@ -730,7 +762,7 @@ impl Group {
 
     /// All trouble is over. Everything works again within 10 seconds, all nodes agree, and all answers fit
     /// what they agreed on.
-    pub fn check(mut self) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    pub fn check(mut self) -> Vec<Change> {
         self.quick_disks();
         self.all_ways();
         (self.slow, self.rough) = (20, false);
@@ -754,16 +786,15 @@ impl Group {
                     .map(|n| n.member.as_ref().unwrap().journal())
             };
             let last = journals().next().unwrap().last();
-            journals().all(|j| j.last() == last && j.settled() == last.index)
+            // And all of it is on the disks too, but after a slow time not at once.
+            journals()
+                .all(|j| j.last() == last && j.settled() == last.index && !j.settled_is_news())
         };
         while !agreed(&self) {
-            assert!(self.now < end, "they don't agree");
-            self.run(50);
-        }
-        // Then all is on the disks too, but after a slow time not at once.
-        let saved = |node: &Node| !node.member.as_ref().unwrap().journal().settled_is_news();
-        while !self.nodes.iter().all(saved) {
-            assert!(self.now < end + 20_000, "what is settled is never saved");
+            assert!(
+                self.now < end + 20_000,
+                "they don't agree, or it is never saved"
+            );
             self.run(50);
         }
         let writes = |node: &Node| {
@@ -772,14 +803,22 @@ impl Group {
             entries
                 .filter_map(|entry| match entry.what {
                     What::Start(_) => None,
-                    What::Put(key, value) => Some((key, Some(value))),
-                    What::Del(key) => Some((key, None)),
+                    What::Put(key, value, until) => Some(Change {
+                        key,
+                        value: Some(value),
+                        until,
+                    }),
+                    What::Del(key) => Some(Change {
+                        key,
+                        value: None,
+                        until: None,
+                    }),
                 })
                 .collect::<Vec<_>>()
         };
         let list = writes(&self.nodes[0]);
         let mut pairs = BTreeMap::new();
-        for (key, value) in &list {
+        for Change { key, value, .. } in &list {
             match value {
                 Some(value) => pairs.insert(key.clone(), value.clone()),
                 None => pairs.remove(key),
@@ -789,8 +828,21 @@ impl Group {
             assert!(writes(node) == list, "node {i} has another list");
             let journal = node.member.as_ref().unwrap().journal();
             assert_eq!(journal.pairs().unwrap(), pairs, "node {i}");
-            // `get` and `scan` show the same.
+            // `get` and `scan` show the same, but go by the clock.
+            node.disk.set_clock(0);
             assert_eq!(crate::list(&node.disk).unwrap(), pairs, "node {i}, stopped");
+            let mut stay = pairs.clone();
+            for Change { key, until, .. } in &list {
+                // Only the last one of each key counts.
+                match until {
+                    Some(_) => stay.remove(key),
+                    None => pairs
+                        .get(key)
+                        .and_then(|value| stay.insert(key.clone(), value.clone())),
+                };
+            }
+            node.disk.set_clock(Time::MAX);
+            assert_eq!(crate::list(&node.disk).unwrap(), stay, "node {i}, later");
             let file = node.disk.read(minikv::node::journal::FILE).unwrap();
             assert_eq!(file[..NAME.len()], NAME[..]);
         }
@@ -802,9 +854,17 @@ impl Group {
 /// What this key is after the op, if that is said there.
 fn new_value(op: &Op, key: &[u8]) -> Option<Vec<u8>> {
     match op {
-        Op::Put(there, value) | Op::Swap(there, _, value) if there == key => Some(value.clone()),
+        Op::Put(there, value, _) | Op::Swap(there, _, value) if there == key => Some(value.clone()),
         _ => None,
     }
+}
+
+/// One write in the list on which the nodes agreed. No value: the key goes away.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub key: Vec<u8>,
+    pub value: Option<Vec<u8>>,
+    pub until: Option<Time>,
 }
 
 impl History {
@@ -827,17 +887,17 @@ impl History {
     }
 
     /// Do all answers fit this one order of all writes?
-    pub fn check(&self, list: &[(Vec<u8>, Option<Vec<u8>>)]) {
+    pub fn check(&self, list: &[Change]) {
         // Where in the list is each write? Its value says that if it was asked only once. Otherwise only
         // the answer does.
         let mut times: BTreeMap<&[u8], usize> = BTreeMap::new();
         for op in self.all.iter().flat_map(|asked| &asked.ops) {
-            if let Op::Put(_, value) | Op::Swap(_, _, value) = op {
+            if let Op::Put(_, value, _) | Op::Swap(_, _, value) = op {
                 *times.entry(value).or_default() += 1;
             }
         }
         let mut places: BTreeMap<&[u8], usize> = BTreeMap::new();
-        for (i, (_, value)) in list.iter().enumerate() {
+        for (i, Change { value, .. }) in list.iter().enumerate() {
             if let Some(value) = value.as_ref().filter(|value| times[&value[..]] == 1) {
                 assert!(places.insert(value, i + 1).is_none(), "done twice");
             }
@@ -845,7 +905,7 @@ impl History {
         // The places that change each key, and what it is from then on.
         type Places<'l> = Vec<(usize, Option<&'l [u8]>)>;
         let mut changes: BTreeMap<&[u8], Places<'_>> = BTreeMap::new();
-        for (i, (key, value)) in list.iter().enumerate() {
+        for (i, Change { key, value, .. }) in list.iter().enumerate() {
             let changes = changes.entry(key).or_default();
             changes.push((i + 1, value.as_deref()));
         }
@@ -854,26 +914,74 @@ impl History {
             let until = changes(key).iter().take_while(|(at, _)| *at <= place);
             until.last().and_then(|(_, value)| *value)
         };
+        // Nobody but the leader takes away a key that nobody asked it for, and only one that has to end.
+        let mut asked_for: BTreeSet<usize> = BTreeSet::new();
+        let mut unsure: BTreeMap<&[u8], usize> = BTreeMap::new();
+        for asked in &self.all {
+            for (i, op) in asked.ops.iter().enumerate() {
+                match (op, &asked.heard) {
+                    (Op::Del(_), Some((_, Reply::Answers(answers)))) => {
+                        if let Answer::Ok(number) = answers[i] {
+                            asked_for.insert(number as usize);
+                        }
+                    }
+                    (Op::Del(key), _) => *unsure.entry(key).or_default() += 1,
+                    _ => {}
+                }
+            }
+        }
+        // The keys that were taken away because of their end: at this place, and what the end was.
+        let mut ended: BTreeMap<usize, Time> = BTreeMap::new();
+        let mut until: BTreeMap<&[u8], Time> = BTreeMap::new();
+        for (i, change) in list.iter().enumerate() {
+            let before = until.remove(&change.key[..]);
+            if let Some(time) = change.until {
+                until.insert(&change.key, time);
+            }
+            if change.value.is_none() && !asked_for.contains(&(i + 1)) {
+                match (unsure.get_mut(&change.key[..]), before) {
+                    (Some(1..), Some(_)) => {}
+                    (Some(unsure @ 1..), None) => *unsure -= 1,
+                    (_, Some(time)) => drop(ended.insert(i + 1, time)),
+                    (_, None) => panic!("{change:?} at {}: nobody wanted that", i + 1),
+                }
+            }
+        }
+        // Can this be shown at this place, going by the time? The clocks may be a bit wrong.
+        let wrong = self.wrong;
+        let in_time = |key: &[u8], place: usize, asked: &Asked| {
+            let (from, to) = asked.times;
+            let last = changes(key).iter().rev().find(|(at, _)| *at <= place);
+            last.is_none_or(|(at, _)| {
+                let too_late = list[at - 1]
+                    .until
+                    .is_some_and(|until| from >= until + wrong);
+                let end = ended.get(at);
+                let too_early = end.is_some_and(|until| to.saturating_add(wrong) < *until);
+                !too_late && !too_early
+            })
+        };
         // For each write: when it was asked and heard of, and its place.
         let mut writes = Vec::new();
         for asked in self.all.iter().filter(|asked| !asked.ops[0].is_get()) {
             let heard = asked.heard.as_ref();
             for (i, op) in asked.ops.iter().enumerate() {
                 let mut place = match op {
-                    Op::Put(_, value) | Op::Swap(_, _, value) => places.get(&value[..]).copied(),
+                    Op::Put(_, value, _) | Op::Swap(_, _, value) => places.get(&value[..]).copied(),
                     _ => None,
                 };
                 if let Some((_, Reply::Answers(answers))) = heard {
                     match (op, &answers[i]) {
                         (_, Answer::Ok(number)) => {
                             let expected = match op {
-                                Op::Put(key, value) | Op::Swap(key, _, value) => {
-                                    (key.clone(), Some(value.clone()))
+                                Op::Put(key, value, _) | Op::Swap(key, _, value) => {
+                                    (key, Some(value))
                                 }
-                                Op::Del(key) | Op::Get(key) => (key.clone(), None),
+                                Op::Del(key) | Op::Get(key) => (key, None),
                             };
                             let number = *number as usize;
-                            assert_eq!(list[number - 1], expected, "ok {number}");
+                            let Change { key, value, .. } = &list[number - 1];
+                            assert_eq!((key, value.as_ref()), expected, "ok {number}");
                             place = Some(number);
                         }
                         (Op::Swap(..), Answer::No) => assert_eq!(place, None, "{op:?} was a no"),
@@ -887,6 +995,24 @@ impl History {
                         Some(&old[..]),
                         "{op:?} at {place}"
                     );
+                    assert!(in_time(key, place - 1, asked), "wrong time: {asked:?}");
+                }
+                if let Some(place) = place {
+                    match (op, list[place - 1].until) {
+                        (Op::Put(_, _, Some(seconds)), Some(until)) => {
+                            let start = until - seconds * 1000;
+                            // After a `retry` it may still be carried out, as long as nothing was asked since.
+                            let to = match heard {
+                                Some((_, Reply::Answers(_))) => asked.times.1,
+                                _ => Time::MAX,
+                            };
+                            let fits =
+                                asked.times.0 <= start + wrong && start <= to.saturating_add(wrong);
+                            assert!(fits, "{until}: {asked:?}");
+                        }
+                        (Op::Put(_, _, Some(_)), None) => panic!("no end: {asked:?}"),
+                        (_, until) => assert_eq!(until, None, "{asked:?}"),
+                    }
                 }
                 if let Some((_, Reply::Refused)) = heard {
                     assert_eq!(place, None, "{op:?} was refused");
@@ -962,12 +1088,16 @@ impl History {
                             });
                             let to = to.min(next.unwrap_or(usize::MAX));
                             let old = Some(&old[..]);
-                            if value_at(key, from) == old {
-                                let mut later = changes(key).iter().filter(|(at, _)| *at > from);
-                                let other = later.find(|(_, value)| *value != old);
-                                from = other.map_or(usize::MAX, |(at, _)| *at);
-                            }
-                            assert!(from < to, "{op:?} got no, but nobody was faster");
+                            let later = changes(key).iter().map(|(at, _)| *at);
+                            let mut places = [from].into_iter().chain(later);
+                            let fits = |place: &usize| {
+                                let other = value_at(key, *place) != old;
+                                *place >= from && other && in_time(key, *place, get)
+                            };
+                            let place = places.find(fits).filter(|place| *place < to);
+                            from = place.unwrap_or_else(|| {
+                                panic!("{op:?} got no, but nobody was faster: {get:?}")
+                            });
                         }
                         _ => unreachable!("checked above"),
                     }
@@ -977,7 +1107,7 @@ impl History {
             }
             let mut there: BTreeMap<&[u8], &[u8]> = BTreeMap::new();
             let mut change = |place: usize| {
-                let (key, value) = &list[place - 1];
+                let Change { key, value, .. } = &list[place - 1];
                 match value {
                     Some(value) => there.insert(key, value),
                     None => there.remove(&key[..]),
@@ -989,17 +1119,18 @@ impl History {
                 now = change(place);
             }
             let mut place = from;
-            let fits = |there: &BTreeMap<&[u8], &[u8]>| {
+            let fits = |there: &BTreeMap<&[u8], &[u8]>, place: usize| {
                 get.ops.iter().zip(answers).all(|(op, answer)| {
-                    let (Op::Get(key) | Op::Del(key) | Op::Put(key, _) | Op::Swap(key, ..)) = op;
-                    match answer {
-                        Answer::Value(value) => there.get(&key[..]) == Some(&&value[..]),
-                        Answer::Missing => !there.contains_key(&key[..]),
-                        Answer::Ok(_) | Answer::No => false,
-                    }
+                    let (Op::Get(key) | Op::Del(key) | Op::Put(key, ..) | Op::Swap(key, ..)) = op;
+                    in_time(key, place, get)
+                        && match answer {
+                            Answer::Value(value) => there.get(&key[..]) == Some(&&value[..]),
+                            Answer::Missing => !there.contains_key(&key[..]),
+                            Answer::Ok(_) | Answer::No => false,
+                        }
                 })
             };
-            while !fits(&now) {
+            while !fits(&now, place) {
                 place += 1;
                 assert!(place < to, "{get:?} doesn't fit places {from} to {to}");
                 now = change(place);

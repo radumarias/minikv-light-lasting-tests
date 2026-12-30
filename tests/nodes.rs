@@ -277,9 +277,21 @@ fn each_line_has_one_answer() {
         ("get a", "value x ttl 5s"),
         ("put a ttl 5", "ok"),
         ("get a", "value ttl 5"),
-        ("put a x ttl 5", "error"),
         ("put a x ttl 0", "error"),
+        ("put a x ttl 1000000001", "error"),
+        ("put a x ttl 99999999999999999999999", "error"),
         ("get a", "value ttl 5"),
+        ("put a x ttl 1000000000", "ok"),
+        ("get a", "value x"),
+        ("put a x y  ttl 0500", "ok"),
+        ("get a", "value x y "),
+        ("put a  ttl 500", "ok"),
+        ("get a", "value "),
+        ("swap a  x ttl 5", "ok"),
+        ("get a", "value x ttl 5"),
+        ("swap a x ttl 5 y", "no"),
+        ("put a 1 ttl 500", "ok"),
+        ("swap a 1 2", "ok"),
         ("del a", "ok"),
         ("get a", "none"),
         ("del a", "ok"),
@@ -344,6 +356,9 @@ fn each_line_has_one_answer() {
     lines.push((format!("swap {long_key} {other}2 {one}"), "error"));
     lines.push((format!("swap {long_key} {other} {one}1"), "error"));
     lines.push((format!("swap {long_key}k 1 2"), "error"));
+    lines.push((format!("put {long_key} {one} ttl 1000000000"), "ok"));
+    lines.push((format!("put {long_key} {one}1 ttl 5"), "error"));
+    lines.push((format!("swap {long_key} {one} {other}"), "ok"));
     lines.push((format!("swap {long_key} {other} {longest}"), "ok"));
 
     // One after the other on each node, and all together without waiting.
@@ -443,6 +458,82 @@ fn only_one_swap_wins_whatever_happens() {
     // The numbers of the writes go up like the counter.
     let numbers = winners.values().map(|ok| ok[3..].parse::<u64>().unwrap());
     assert!(numbers.is_sorted_by(|a, b| a < b));
+}
+
+/// The user's example with real nodes and a real clock. Each of them is asked, and one after the other is
+/// killed and comes back.
+#[test]
+fn a_key_that_ends_by_itself() {
+    let mut group = started(3);
+    assert_eq!(group.insist(&[0], "put lock anna ttl 3"), "ok 1");
+    let start = Instant::now();
+    group.insist(&[1], "put other anna ttl 3");
+    group.insist(&[2], "put stays 1 ttl 1000");
+    assert!(group.insist(&[1], "swap lock anna bert").starts_with("ok "));
+    for node in 0..3 {
+        assert_eq!(group.insist(&[node], "get other"), "value anna");
+    }
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "this computer is too slow"
+    );
+    group.kill(0);
+    sleep(Duration::from_millis(3500));
+    assert_eq!(group.insist(&[1], "swap other anna bert"), "no");
+    assert_eq!(group.insist(&[2], "get other"), "none");
+    group.start(0);
+    assert_eq!(group.insist(&[0], "get other"), "none");
+    for node in 0..3 {
+        assert_eq!(group.insist(&[node], "get lock"), "value bert");
+        assert_eq!(group.insist(&[node], "get stays"), "value 1");
+    }
+    // On the folder of a stopped node, the clock counts too.
+    group.insist(&[0], "put soon 1 ttl 4");
+    let start = Instant::now();
+    sleep(Duration::from_millis(1500));
+    (0..3).for_each(|node| group.kill(node));
+    let scan = "lock\tbert\nsoon\t1\nstays\t1\n";
+    assert_eq!(group.run(0, &["scan"]).1, scan);
+    assert_eq!(group.run(0, &["get", "soon"]).0, Some(0));
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "this computer is too slow"
+    );
+    sleep(Duration::from_millis(2700));
+    assert_eq!(group.run(0, &["get", "soon"]).0, Some(1));
+    assert_eq!(group.run(0, &["scan"]).1, "lock\tbert\nstays\t1\n");
+}
+
+/// The file was written by the program from before there were keys with an end on nodes.
+#[test]
+fn a_node_from_before_keeps_working() {
+    let temp = tempfile::tempdir().unwrap();
+    let before = include_bytes!("stores/before-ends.node");
+    fs::write(temp.path().join("minikv.node"), before).unwrap();
+    let scan = |expected: &str| {
+        let (code, out, said) = run(temp.path(), &["scan"]);
+        assert_eq!((code, &out[..], &said[..]), (Some(0), expected, ""));
+    };
+    scan("milk\t3\nnote\tx ttl 5s\n");
+    let address = "127.77.77.77:7099";
+    let mut command = Command::new(PROGRAM);
+    command.arg(temp.path()).args(["node", "0", address]);
+    let mut child = command.spawn().unwrap();
+    let start = Instant::now();
+    let mut client = loop {
+        match Client::to(address) {
+            Some(client) => break client,
+            None => sleep(Duration::from_millis(20)),
+        }
+        assert!(start.elapsed() < TEN_SECONDS);
+    };
+    assert_eq!(client.insist("get milk"), "value 3");
+    assert_eq!(client.insist("put milk 4 ttl 1000"), "ok 6");
+    assert_eq!(client.insist("swap milk 4 5"), "ok 7");
+    sleep(Duration::from_millis(1500));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    scan("milk\t5\nnote\tx ttl 5s\n");
 }
 
 #[test]

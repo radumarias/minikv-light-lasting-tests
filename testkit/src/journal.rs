@@ -96,6 +96,27 @@ impl Kept {
             assert_eq!(journal.first_of(wanted), first);
         }
         assert_eq!(journal.pairs().unwrap(), self.pairs());
+        // What it says about ends, a few keys at a time.
+        let ends = self.ends();
+        for now in [0, 100, 255] {
+            let (mut found, mut from) = (Vec::new(), Vec::new());
+            for look in 1.. {
+                let (ended, next) = journal.ended(&from, 1 + look % 3, look % 2, now);
+                found.extend(ended);
+                from = next;
+                if from.is_empty() {
+                    break;
+                }
+            }
+            let ended = ends.iter().filter(|(_, until)| **until <= now);
+            assert!(
+                found.iter().eq(ended.map(|(key, _)| key)),
+                "{found:?} at {now}"
+            );
+        }
+        for key in self.pairs().keys() {
+            assert_eq!(journal.until(key, None), ends.get(key).copied());
+        }
         let group = match self.entries.first() {
             Some(Entry {
                 what: What::Start(by),
@@ -106,12 +127,26 @@ impl Kept {
         assert_eq!(journal.group(), group);
     }
 
+    /// The settled keys that have an end.
+    fn ends(&self) -> BTreeMap<Vec<u8>, u64> {
+        let mut ends = BTreeMap::new();
+        for entry in &self.entries[..self.settled as usize] {
+            if let Some(key) = entry.what.key() {
+                match entry.what {
+                    What::Put(_, _, Some(until)) => drop(ends.insert(key.to_vec(), until)),
+                    _ => drop(ends.remove(key)),
+                }
+            }
+        }
+        ends
+    }
+
     pub fn pairs(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
         let mut pairs = BTreeMap::new();
         for entry in &self.entries[..self.settled as usize] {
             match &entry.what {
                 What::Start(_) => {}
-                What::Put(key, value) => drop(pairs.insert(key.clone(), value.clone())),
+                What::Put(key, value, _) => drop(pairs.insert(key.clone(), value.clone())),
                 What::Del(key) => drop(pairs.remove(key)),
             }
         }
@@ -157,7 +192,10 @@ pub fn run(sim: &Sim, acts: &[JournalAct], seed: u64) -> Kept {
                     .extend(changes.iter().map(|(key, value)| Entry {
                         term,
                         what: match value {
-                            Some(value) => What::Put(vec![key % 4], value.clone()),
+                            Some(value) => {
+                                let until = (value.len() % 3 == 0).then_some(*key as u64);
+                                What::Put(vec![key % 4], value.clone(), until)
+                            }
                             None => What::Del(vec![key % 4]),
                         },
                     }));

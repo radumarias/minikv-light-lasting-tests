@@ -110,7 +110,7 @@ fuzz_target!(|groups: Vec<Group>| {
     };
     let put = Entry {
         term,
-        what: What::Put(b"k".to_vec(), b"v".to_vec()),
+        what: What::Put(b"k".to_vec(), b"v".to_vec(), None),
     };
     let new = [start, put];
     let promise = Promise {

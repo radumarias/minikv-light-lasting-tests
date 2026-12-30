@@ -19,13 +19,18 @@ fn simple(line: &[u8]) -> Option<Op> {
             right.then(|| Op::Swap(key.to_vec(), old.to_vec(), new))
         }
         [b"put", key, value @ ..] if right(key) && !value.is_empty() => {
+            let (mut value, mut seconds) = (value, None);
             if let [_, .., b"ttl", digits] = value {
                 if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) {
-                    return None;
+                    let zeros = digits.iter().take_while(|digit| **digit == b'0').count();
+                    let digits = std::str::from_utf8(&digits[zeros..]).unwrap();
+                    let number = digits.parse().ok().filter(|n| *n <= 1_000_000_000)?;
+                    seconds = Some(number);
+                    value = &value[..value.len() - 2];
                 }
             }
             let value = value.join(&b' ');
-            (value.len() <= 1_000_000).then(|| Op::Put(key.to_vec(), value))
+            (value.len() <= 1_000_000).then(|| Op::Put(key.to_vec(), value, seconds))
         }
         _ => None,
     }

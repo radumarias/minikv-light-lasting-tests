@@ -36,7 +36,7 @@ fn pos((term, index): (u8, u8)) -> Pos {
 fn ops(kinds: Vec<u8>) -> Vec<Op> {
     let ops = kinds.into_iter().map(|kind| match kind % 4 {
         0 => Op::Del(vec![kind]),
-        2 => Op::Put(vec![kind], vec![kind]),
+        2 => Op::Put(vec![kind], vec![kind], (kind % 8 == 2).then_some(kind as u64)),
         1 => Op::Swap(vec![kind + 1], vec![kind + 1], vec![kind]),
         _ => Op::Get(vec![kind]),
     });
@@ -83,13 +83,14 @@ fuzz_target!(|data: (&[u8], Vec<(bool, [u8; 3], u8, bool, u8, Say)>)| {
                             term: last as u64,
                             number: first_number.wrapping_add(key as u64 % 8),
                             op: more as u32 / 128,
+                            until: (key % 2 == 0).then_some(key as u64),
                         };
                     }
                     Sent::New(Entry {
                         term: last as u64,
                         what: match start {
                             true => What::Start(key as u64),
-                            false => What::Put(vec![key], vec![more]),
+                            false => What::Put(vec![key], vec![more], (more % 3 == 0).then_some(key as u64)),
                         },
                     })
                 });

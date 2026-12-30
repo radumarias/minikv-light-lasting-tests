@@ -30,6 +30,18 @@
 //! the list, because the write that made it a `no` could still get lost. And like a `get` it waits until more
 //! than half of the nodes have said that this is still the leader.
 //!
+//! # When a key ends
+//!
+//! A `put` with a time gets its end from the clock of the leader, when it comes into the list. From then on it
+//! is the same end for all nodes. But their clocks aren't the same, so none of them may just say that a key
+//! has ended: another one could still give its value later. Only the leader looks at its clock, and when a key
+//! has ended by that, it puts a `del` into the list. So a key ends at one place in the list, for everybody and
+//! for ever, whoever leads later and whatever the clocks say.
+//!
+//! The leader does so before it answers: when a `get` or a `swap` asks for a key that has ended, the `del` comes
+//! into the list first, and the answer waits for it like for any other write in front of it. Besides that, it
+//! goes through all keys all the time, a few at a time, so that those that nobody asks for don't fill the memory.
+//!
 //! # When there is more to do than can be done
 //!
 //! A `retry` in such a moment would only make more work, because the client asks again. So a line waits as
@@ -71,6 +83,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::error::{Error, Result};
 use crate::folder::Folder;
+use crate::format::Time;
 use crate::node::journal::{Entry, Journal, Pos, Promise, Update, Vote, What, Who};
 use crate::node::message::{Answer, Body, Message, Op, Reply, Sent};
 
@@ -115,6 +128,10 @@ const ALL: Clock = 4000;
 const SAVE: Clock = 1000;
 /// Without a leader for so long, it is worth a message.
 const SILENCE: Clock = 5000;
+/// The leader looks at so many keys at least, one beat after the other, to find those that have ended.
+const LOOK: usize = 1000;
+/// And takes away about so many bytes of keys at once.
+const ENDS: usize = 256 << 10;
 /// About so many bytes of values are read for one answer.
 const ANSWER_BYTES: usize = 512 << 10;
 /// About how much is done at once. (The tests set all of it lower.)
@@ -224,15 +241,20 @@ struct Lead {
     turn: usize,
     /// In the list, but not on the disk yet.
     unsaved: Vec<Entry>,
-    /// The newest entry of each key, as far as it isn't settled. `None` before the first `swap`.
+    /// The newest entry of each key, as far as it isn't settled. `None` as long as nobody had to know that:
+    /// no `swap` came, and no entry that isn't settled had an end.
     newest: Option<HashMap<Vec<u8>, u64>>,
     /// In the list, but not settled. Or a `no` that isn't sure yet.
     writes: VecDeque<Unsettled>,
     unsettled_bytes: usize,
     /// The last time that something was settled, or that there was nothing to settle.
     got_on: Clock,
-
     reads: Vec<Read>,
+    /// It goes on from this key to look for those that have ended, at this time, and only when everything up
+    /// to this entry is settled.
+    look_from: Vec<u8>,
+    look_at: Clock,
+    look_behind: u64,
 }
 
 /// The leader can answer it when more than half of the others have answered to this beat.
@@ -267,6 +289,30 @@ impl Unsettled {
 }
 
 impl Lead {
+    /// From now on, `newest` is kept.
+    fn know_newest<F: Folder>(&mut self, journal: &Journal<F>) -> &HashMap<Vec<u8>, u64> {
+        self.newest.get_or_insert_with(|| {
+            let unsaved = (journal.last().index + 1..).zip(&self.unsaved);
+            let unsaved = unsaved.filter_map(|(index, entry)| Some((index, entry.what.key()?)));
+            let all = journal.unsettled_keys().chain(unsaved);
+            all.map(|(index, key)| (key.to_vec(), index)).collect()
+        })
+    }
+
+    /// The newest entry of the key if it isn't settled, and if it isn't in the journal yet, what it says.
+    fn newest<F: Folder>(&self, journal: &Journal<F>, key: &[u8]) -> (Option<u64>, Option<&What>) {
+        let index = self
+            .newest
+            .as_ref()
+            .and_then(|newest| newest.get(key))
+            .copied();
+        let unsaved = index.and_then(|index| index.checked_sub(journal.last().index + 1));
+        (
+            index,
+            unsaved.map(|place| &self.unsaved[place as usize].what),
+        )
+    }
+
     /// Is this the value of the key at the end of the list?
     fn is_value<F: Folder>(
         &mut self,
@@ -274,20 +320,60 @@ impl Lead {
         key: &[u8],
         value: &[u8],
     ) -> Result<bool> {
-        let last = journal.last().index;
-        let newest = self.newest.get_or_insert_with(|| {
-            let unsaved = (last + 1..).zip(&self.unsaved);
-            let unsaved = unsaved.filter_map(|(index, entry)| Some((index, entry.what.key()?)));
-            let all = journal.unsettled_keys().chain(unsaved);
-            all.map(|(index, key)| (key.to_vec(), index)).collect()
-        });
-        let index = newest.get(key).copied();
-        match index.and_then(|index| index.checked_sub(last + 1)) {
-            Some(place) => match &self.unsaved[place as usize].what {
-                What::Put(_, there) => Ok(there == value),
-                _ => Ok(false),
-            },
-            None => journal.is_value(key, index, value),
+        self.know_newest(journal);
+        match self.newest(journal, key) {
+            (_, Some(What::Put(_, there, _))) => Ok(there == value),
+            (_, Some(_)) => Ok(false),
+            (index, None) => journal.is_value(key, index, value),
+        }
+    }
+
+    /// If the key is there at the end of the list, but its time is over, a `del` comes behind it.
+    fn end_if_over<F: Folder>(&mut self, journal: &Journal<F>, term: u64, key: &[u8], now: Time) {
+        let is_over = |until: Option<Time>| until.is_some_and(|until| now >= until);
+        if self.newest.is_none() {
+            // Then no entry that isn't settled has an end.
+            if !is_over(journal.until(key, None)) {
+                return;
+            }
+            self.know_newest(journal);
+        }
+        let until = match self.newest(journal, key) {
+            (_, Some(What::Put(_, _, until))) => *until,
+            (_, Some(_)) => None,
+            (index, None) => journal.until(key, index),
+        };
+        if is_over(until) {
+            let what = What::Del(key.to_vec());
+            self.add(self.end(journal) + 1, Entry { term, what });
+        }
+    }
+
+    /// The number of the last entry in the list.
+    fn end<F: Folder>(&self, journal: &Journal<F>) -> u64 {
+        journal.last().index + self.unsaved.len() as u64
+    }
+
+    /// Goes on looking for keys that have ended. It gets around in 10 seconds, or later if there is much to do.
+    fn look_for_ends<F: Folder>(
+        &mut self,
+        journal: &Journal<F>,
+        term: u64,
+        clock: Clock,
+        now: Time,
+    ) {
+        if clock < self.look_at || journal.settled() < self.look_behind {
+            return;
+        }
+        self.look_at = clock + BEAT;
+        let look = (journal.keys() / 50).clamp(LOOK, 20 * LOOK);
+        let (ended, next) = journal.ended(&self.look_from, look, ENDS, now);
+        self.look_from = next;
+        for key in &ended {
+            self.end_if_over(journal, term, key, now);
+        }
+        if !ended.is_empty() {
+            self.look_behind = self.end(journal);
         }
     }
 
@@ -963,9 +1049,14 @@ impl<F: Folder> Member<F> {
     fn find_mine(&self, leader: usize, entries: Vec<Sent>) -> Option<Vec<Entry>> {
         let entries = entries.into_iter().map(|sent| match sent {
             Sent::New(entry) => Some(entry),
-            Sent::Yours { term, number, op } => {
+            Sent::Yours {
+                term,
+                number,
+                op,
+                until,
+            } => {
                 let forwarded = self.forwarded.get(&number).filter(|f| f.to == leader)?;
-                let what = What::of(forwarded.ask.ops.get(op as usize)?.clone())?;
+                let what = What::of(forwarded.ask.ops.get(op as usize)?.clone(), until)?;
                 Some(Entry { term, what })
             }
         });
@@ -1063,7 +1154,9 @@ impl<F: Folder> Member<F> {
             lead.beat_now |= now >= lead.beat_at + BEAT;
             let there = lead.others.iter().filter(|o| now < o.heard + ALONE);
             let there = 1 + there.count();
-            if lead.writes.is_empty() {
+            let settled = self.journal.settled();
+            let waits = |read: &Read| read.index.is_some_and(|index| index > settled);
+            if lead.writes.is_empty() && !lead.reads.iter().any(waits) {
                 lead.got_on = now;
             }
             for other in &mut lead.others {
@@ -1072,7 +1165,6 @@ impl<F: Folder> Member<F> {
                     other.doubts = true;
                 }
             }
-            let settled = self.journal.settled();
             let stands = now >= lead.got_on + STANDSTILL;
             let is_late = |since: Clock| stands && now >= since + WRITE || now >= since + LONGEST;
             let late = |write: &Unsettled| is_late(write.since);
@@ -1087,7 +1179,7 @@ impl<F: Folder> Member<F> {
                     .into_iter()
                     .partition(|read: &Read| {
                         // As long as it waits for writes, it has as much time as they have.
-                        match read.index.is_some_and(|index| index > settled) {
+                        match waits(read) {
                             true => is_late(read.ask.since),
                             false => now >= read.ask.since + WRITE,
                         }
@@ -1331,7 +1423,15 @@ impl<F: Folder> Member<F> {
             unsettled_bytes: 0,
             got_on: now,
             reads: Vec::new(),
+            look_from: Vec::new(),
+            look_at: now,
+            look_behind: start,
         }));
+        if self.journal.unsettled_has_end() {
+            if let Role::Leader(lead) = &mut self.role {
+                lead.know_newest(&self.journal);
+            }
+        }
         Ok(())
     }
 
@@ -1481,8 +1581,15 @@ impl<F: Folder> Member<F> {
                 }
             }
         }
+        let wall = self.journal.now();
         for ask in asks {
-            let first = before.index + 1 + lead.unsaved.len() as u64;
+            // First of all, so that the entries of the lines follow each other.
+            for op in &ask.ops {
+                if let Op::Swap(key, ..) = op {
+                    lead.end_if_over(&self.journal, term, key, wall);
+                }
+            }
+            let first = lead.end(&self.journal) + 1;
             let bytes = ask.bytes();
             let mut no = Vec::new();
             for (line, op) in (0..).zip(ask.ops) {
@@ -1492,10 +1599,16 @@ impl<F: Folder> Member<F> {
                         continue;
                     }
                 }
+                let until = match &op {
+                    Op::Put(_, _, Some(seconds)) => {
+                        lead.know_newest(&self.journal);
+                        Some(wall.saturating_add(seconds.saturating_mul(1000)))
+                    }
+                    _ => None,
+                };
                 // There are no gets among them.
-                if let Some(what) = What::of(op) {
-                    let index = before.index + 1 + lead.unsaved.len() as u64;
-                    lead.add(index, Entry { term, what });
+                if let Some(what) = What::of(op, until) {
+                    lead.add(lead.end(&self.journal) + 1, Entry { term, what });
                 }
             }
             // Only what is asked from now on says that this was still the leader then.
@@ -1506,16 +1619,23 @@ impl<F: Folder> Member<F> {
                 asker: ask.asker,
                 since: ask.since,
                 first,
-                last: before.index + lead.unsaved.len() as u64,
+                last: lead.end(&self.journal),
                 bytes,
                 no,
                 beat,
             });
         }
-        let end = before.index + lead.unsaved.len() as u64;
-        for read in &mut lead.reads {
-            read.index.get_or_insert(end);
+        let mut reads = std::mem::take(&mut lead.reads);
+        for read in reads.iter_mut().filter(|read| read.index.is_none()) {
+            for op in &read.ask.ops {
+                if let Op::Get(key) = op {
+                    lead.end_if_over(&self.journal, term, key, wall);
+                }
+            }
+            read.index = Some(lead.end(&self.journal));
         }
+        lead.reads = reads;
+        lead.look_for_ends(&self.journal, term, now, wall);
         // As much of it as is sent at once.
         let mut entries = Vec::new();
         let mut bytes = 0;
@@ -1562,8 +1682,17 @@ impl<F: Folder> Member<F> {
                 let entry = place.and_then(|place| entries.get_mut(place as usize));
                 if let (true, Some(Sent::New(entry))) = (by == node, entry) {
                     if entry.bytes() > self.limits.big {
+                        let until = match entry.what {
+                            What::Put(_, _, until) => until,
+                            _ => None,
+                        };
                         let (term, op) = (entry.term, write.line_of(index));
-                        entries[place.unwrap() as usize] = Sent::Yours { term, number, op };
+                        entries[place.unwrap() as usize] = Sent::Yours {
+                            term,
+                            number,
+                            op,
+                            until,
+                        };
                     }
                 }
             }
@@ -1616,7 +1745,7 @@ impl<F: Folder> Member<F> {
             lead.got_on = now;
         }
         let settled = self.journal.settled();
-        let end = last + lead.unsaved.len() as u64;
+        let end = lead.end(&self.journal);
         lead.forget_settled(settled, end, self.limits.keys);
         let beat = more_than_half(lead, self.me, lead.beat, |other| other.beat);
         let is_sure = |write: &Unsettled| write.last <= settled && write.beat <= beat;
@@ -1710,7 +1839,7 @@ impl<F: Folder> Member<F> {
         for ask in ready {
             let (mut answers, mut bytes) = (Vec::new(), 0);
             for op in &ask.ops {
-                let (Op::Get(key) | Op::Del(key) | Op::Put(key, _) | Op::Swap(key, ..)) = op;
+                let (Op::Get(key) | Op::Del(key) | Op::Put(key, ..) | Op::Swap(key, ..)) = op;
                 let value = self.journal.get(key)?;
                 bytes += value.iter().map(Vec::len).sum::<usize>();
                 answers.push(value.map_or(Answer::Missing, Answer::Value));
