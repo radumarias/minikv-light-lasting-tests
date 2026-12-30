@@ -8,17 +8,19 @@ use crate::error::{Doing, Error, Result};
 use crate::folder::{Folder, RealFolder};
 use crate::format::{MAX_KEY, MAX_VALUE};
 use crate::node::{self, run::Nodes};
+use crate::repair;
 use crate::store::{self, Batch, Writer};
 
 const PRINTING: &str = "printing the answer";
 
 const USAGE: &str =
-    "minikv <dir> put K V [ttl SECONDS] | swap K OLD NEW | del K | get K | scan | compact | load | batch
+    "minikv <dir> put K V [ttl SECONDS] | swap K OLD NEW | del K | get K | scan | compact | repair | load | batch
 minikv <dir> node ID ADDR,ADDR,...
 K has 1 to 1024 bytes, V has 0 to 1000000 bytes, SECONDS is a whole number from 1 to 1000000000.
 swap puts NEW in place of OLD, but only if the value of K is OLD now.
 load reads lines from stdin: put K V, put K V ttl SECONDS, del K or compact.
 batch reads such lines too, but no compact, and makes all of these changes at once.
+repair keeps the writes before the first damaged one, and puts the damaged file aside.
 node runs one node of a group of 1 to 7. ADDR is host:port, and ID is this node's place in the list,
 counted from 0.";
 
@@ -28,8 +30,10 @@ pub const MAX_LINE: usize =
 /// Stands between a value and its seconds.
 const TTL: &[u8] = b" ttl ";
 const MAX_SECONDS: u64 = 1_000_000_000;
-/// `load` writes this much together at most.
-const BATCH_BYTES: usize = 8 << 20;
+/// `load` writes this much together at most, and in a small store less: each line goes into the file, also if
+/// a later one replaces it, and the file must not get much bigger than what is in the store.
+const BATCH_BYTES: u64 = 8 << 20;
+const SMALL_BATCH_BYTES: u64 = 512 << 10;
 const BATCH_LINES: usize = 100_000;
 /// More than this is refused by `batch`, which has to hold all of it in memory.
 const MAX_BATCH_BYTES: u64 = 100_000_000;
@@ -91,6 +95,17 @@ fn run(args: &[OsString]) -> Result<u8> {
             change(dir, &mut out, |writer| writer.write(&batch))
         }
         [b"compact"] => change(dir, &mut out, |writer| writer.compact()),
+        [b"repair"] => {
+            let Some(folder) = open(dir)? else {
+                return Err(repair::no_store());
+            };
+            let repaired = locked(&folder, true, || repair::repair(&folder))?;
+            if let Some(what) = repaired.message {
+                let _ = writeln!(io::stderr(), "minikv: {what}");
+            }
+            print(&mut out, format!("ok {}\n", repaired.writes).as_bytes())?;
+            Ok(0)
+        }
         [b"load"] => {
             let folder = open_or_make(dir)?;
             load(&folder, &mut io::stdin().lock(), &mut out)?;
@@ -380,7 +395,7 @@ pub fn load<F: Folder>(folder: &F, input: &mut dyn Read, out: &mut dyn Write) ->
     let mut writer = locked(folder, true, || Writer::open(folder))?;
 
     let mut lines = Lines::new(input);
-    let mut batch = Batch::default();
+    let mut batch = Batch::of_lines();
     let mut number = 0u64;
     loop {
         let next = lines.next();
@@ -395,7 +410,8 @@ pub fn load<F: Folder>(folder: &F, input: &mut dyn Read, out: &mut dyn Write) ->
                     Ok(Line::Compact) => compact = true,
                     Err(e) => stop = Some(e),
                 }
-                let full = batch.bytes() >= BATCH_BYTES || batch.len() >= BATCH_LINES;
+                let most = (writer.size() / 4).clamp(SMALL_BATCH_BYTES, BATCH_BYTES);
+                let full = batch.bytes() as u64 >= most || batch.len() >= BATCH_LINES;
                 if !(full || compact || stop.is_some()) {
                     continue;
                 }
@@ -412,7 +428,7 @@ pub fn load<F: Folder>(folder: &F, input: &mut dyn Read, out: &mut dyn Write) ->
             })?;
             let answer: String = numbers.map(|n| format!("ok {n}\n")).collect();
             print(out, answer.as_bytes())?;
-            batch = Batch::default();
+            batch = Batch::of_lines();
         }
         if compact {
             let writes = locked(folder, true, || {

@@ -63,3 +63,10 @@ path = "fuzz_targets/node_message.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "repair"
+path = "fuzz_targets/repair.rs"
+test = false
+doc = false
+bench = false

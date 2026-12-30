@@ -3,6 +3,7 @@
 
 pub mod group;
 pub mod journal;
+pub mod repair;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -112,6 +113,9 @@ struct World {
     syncs: usize,
     clock: Time,
     small_file: u64,
+    no_links: bool,
+    /// Reading this byte of the data file fails.
+    bad_place: Option<usize>,
 }
 
 enum Step {
@@ -209,6 +213,16 @@ impl Sim {
     /// From this size on, a file can be too big.
     pub fn set_small_file(&self, size: u64) {
         self.0.borrow_mut().small_file = size;
+    }
+
+    /// This disk can't give a file a second name.
+    pub fn set_no_links(&self) {
+        self.0.borrow_mut().no_links = true;
+    }
+
+    /// The disk can't read this byte of the data file any more.
+    pub fn set_bad_place(&self, at: Option<usize>) {
+        self.0.borrow_mut().bad_place = at;
     }
 
     pub fn had_trouble(&self) -> bool {
@@ -365,6 +379,18 @@ impl Folder for Sim {
         w.change_name(NameOp::Rename(from.into(), to.into(), node))
     }
 
+    fn link(&self, from: &str, to: &str) -> io::Result<()> {
+        let mut w = self.0.borrow_mut();
+        if w.seen.contains_key(to) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        if w.no_links {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let node = *w.seen.get(from).ok_or(io::ErrorKind::NotFound)?;
+        w.change_name(NameOp::Set(to.into(), node))
+    }
+
     fn remove(&self, name: &str) -> io::Result<()> {
         self.0.borrow_mut().change_name(NameOp::Remove(name.into()))
     }
@@ -418,6 +444,12 @@ impl DataFile for SimFile {
     fn read_at(&self, buf: &mut [u8], at: u64) -> io::Result<usize> {
         let w = self.0 .0.borrow();
         let bytes = &w.nodes[self.1].seen;
+        if w.seen.get(store::DATA) == Some(&self.1)
+            && (w.bad_place)
+                .is_some_and(|bad| (at as usize..at as usize + buf.len()).contains(&bad))
+        {
+            return Err(io::Error::from_raw_os_error(5));
+        }
         let from = bytes.len().min(at as usize);
         let len = buf.len().min(bytes.len() - from);
         buf[..len].copy_from_slice(&bytes[from..from + len]);
@@ -606,6 +638,8 @@ pub enum To {
 pub enum Act {
     /// Changes that are written together.
     Write(Vec<(Vec<u8>, To)>),
+    /// The same as lines of `load`: written together, but each of them counts for itself.
+    Lines(Vec<(Vec<u8>, To)>),
     /// Another program puts the new value in place of the old one, if that is the value now. Without an old
     /// one, it takes what was stored last, also if that has ended.
     If {
@@ -631,7 +665,15 @@ pub enum Act {
 
 /// The changes for the store, which are carried out in the model at the same time.
 pub fn batch_of(sim: &Sim, changes: &[(Vec<u8>, To)], model: &mut Model) -> Batch {
-    let mut batch = Batch::default();
+    fill(Batch::default(), sim, changes, model)
+}
+
+/// The same for lines of `load`.
+pub fn lines_of(sim: &Sim, changes: &[(Vec<u8>, To)], model: &mut Model) -> Batch {
+    fill(Batch::of_lines(), sim, changes, model)
+}
+
+fn fill(mut batch: Batch, sim: &Sim, changes: &[(Vec<u8>, To)], model: &mut Model) -> Batch {
     for (key, to) in changes {
         match to {
             To::Put(value) => {
@@ -689,8 +731,11 @@ pub fn run(sim: &Sim, acts: &[Act], seed: u64) -> Model {
                 power_next = *power;
                 Ok(())
             }
-            Act::Write(changes) => {
-                let batch = batch_of(sim, changes, &mut after);
+            Act::Write(changes) | Act::Lines(changes) => {
+                let batch = match act {
+                    Act::Lines(_) => lines_of(sim, changes, &mut after),
+                    _ => batch_of(sim, changes, &mut after),
+                };
                 opened(sim, &mut writer).and_then(|w| {
                     let file = sim.data_file();
                     w.write(&batch)?;
@@ -722,7 +767,10 @@ pub fn run(sim: &Sim, acts: &[Act], seed: u64) -> Model {
                     // What it relied on is safe, and nothing was changed.
                     assert!(!sim.bytes_wait() && !by_itself);
                     assert_eq!(after, model);
-                } else if matches!(act, Act::Write(_) | Act::Compact | Act::If { .. }) {
+                } else if !matches!(
+                    act,
+                    Act::Clock(_) | Act::Reopen | Act::Swap | Act::Trouble { .. }
+                ) {
                     assert!(!sim.bytes_wait(), "it says ok, but not all is safe");
                     assert!(by_itself || !sim.name_waits(), "the name isn't safe");
                     older = None;
@@ -733,7 +781,7 @@ pub fn run(sim: &Sim, acts: &[Act], seed: u64) -> Model {
                     if !matches!(act, Act::If { .. }) {
                         assert_eq!(writer.as_ref().unwrap().writes(), after.writes);
                     }
-                    let nothing = matches!(act, Act::Write(changes) if changes.is_empty());
+                    let nothing = matches!(act, Act::Write(changes) | Act::Lines(changes) if changes.is_empty());
                     if !nothing && !sim.had_trouble() {
                         after.check_size(sim);
                     }

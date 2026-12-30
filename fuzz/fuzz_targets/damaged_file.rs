@@ -10,12 +10,14 @@ use libfuzzer_sys::fuzz_target;
 use minikv::error::Error;
 use minikv::folder::Folder;
 use minikv::store::{Writer, DATA};
-use minikv_testkit::{batch_of, Model, Seen, Sim, To};
+use minikv_testkit::{batch_of, lines_of, Model, Seen, Sim, To};
 
 #[derive(Arbitrary, Debug)]
 enum Do {
     /// The number: 0 deletes, from 200 on the key ends after so many seconds.
     Write(Vec<(u8, u8, Vec<u8>)>),
+    /// The same as lines of `load`.
+    Lines(Vec<(u8, u8, Vec<u8>)>),
     Compact,
     Clock(i16),
 }
@@ -26,8 +28,9 @@ fuzz_target!(|data: (Vec<Do>, Vec<Harm>)| {
     let mut model = Model::default();
     let mut writer = Writer::open(&sim).unwrap();
     for act in acts {
+        let as_lines = matches!(act, Do::Lines(_));
         match act {
-            Do::Write(changes) => {
+            Do::Write(changes) | Do::Lines(changes) => {
                 let to = |kind, value| match kind {
                     0 => To::Del,
                     1..200 => To::Put(value),
@@ -37,7 +40,11 @@ fuzz_target!(|data: (Vec<Do>, Vec<Harm>)| {
                     .into_iter()
                     .map(|(key, kind, value)| (vec![key % 8], to(kind, value)))
                     .collect();
-                let batch = batch_of(&sim, &changes, &mut model);
+                let batch = if as_lines {
+                    lines_of(&sim, &changes, &mut model)
+                } else {
+                    batch_of(&sim, &changes, &mut model)
+                };
                 writer.write(&batch).unwrap();
             }
             Do::Compact => {

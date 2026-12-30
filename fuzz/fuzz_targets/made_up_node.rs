@@ -87,7 +87,7 @@ fuzz_target!(|groups: Vec<Group>| {
     if groups.is_empty() {
         return;
     }
-    let mut bytes = head(NAME, states[1]);
+    let mut bytes = head(NAME, State::EMPTY, states[1]);
     for state in &states[states.len() - 2..] {
         bytes[state.slot_at() as usize..][..40].copy_from_slice(&state.to_bytes());
     }

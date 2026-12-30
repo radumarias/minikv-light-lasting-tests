@@ -4,6 +4,7 @@
 //! * [`store`]: what is written when, so that an `ok` holds
 //! * [`folder`]: the few things the store needs from the disk (the tests put a simulated one there)
 //! * [`log`]: how a group is added to it
+//! * [`repair`]: how a damaged store works again
 //! * [`node`]: the same store on several computers
 //! * [`cli`]: the commands
 
@@ -14,4 +15,5 @@ pub mod folder;
 pub mod format;
 pub mod log;
 pub mod node;
+pub mod repair;
 pub mod store;

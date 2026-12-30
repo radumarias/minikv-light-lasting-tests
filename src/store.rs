@@ -26,10 +26,12 @@ use crate::node::journal;
 pub const DATA: &str = "minikv.data";
 /// The next data file while `compact` writes it.
 pub const NEW_DATA: &str = "minikv.data.new";
-/// Written once when the store is made. If this is there and the data isn't, the data was lost.
+/// The next data file while `repair` writes it.
+pub const REPAIRED: &str = "minikv.data.repaired";
+/// Written once when the store is made, and taken away while `repair` puts another file there. If this is there and the data isn't, the data was lost.
 pub const NOTE: &str = "minikv.note";
 
-const NOTE_TEXT: &[u8] =
+pub(crate) const NOTE_TEXT: &[u8] =
     b"This folder is a store of the program minikv. What was stored is in the file
 minikv.data. This note is here so that minikv can tell if that file gets lost.
 ";
@@ -40,7 +42,7 @@ pub type Take<'a> = &'a mut dyn FnMut(&[u8], &[u8]) -> Result<()>;
 type Add<'a> = &'a mut dyn FnMut(&[u8], &[u8], Option<Time>) -> Result<()>;
 
 /// Opens the data file. `None` if no store was ever made here.
-fn open_data<F: Folder>(folder: &F, write: bool) -> Result<Option<F::File>> {
+pub(crate) fn open_data<F: Folder>(folder: &F, write: bool) -> Result<Option<F::File>> {
     if folder.exists(journal::FILE).doing("opening the store")? {
         let what = "this folder belongs to a node: only the node itself changes it";
         return Err(Error::Refused(what.into()));
@@ -166,8 +168,13 @@ impl<F: DataFile> Listing<F> {
 /// A writer that was killed may have left changes that aren't safe yet. What we show must not be gone
 /// after the power fails.
 fn make_safe<D: DataFile>(file: &D) -> Result<()> {
+    synced(file.sync())
+}
+
+/// Somebody who only reads can't make anything safe on a disk that takes no changes.
+pub(crate) fn synced(done: std::io::Result<()>) -> Result<()> {
     use std::io::ErrorKind::{InvalidInput, ReadOnlyFilesystem, Unsupported};
-    match file.sync() {
+    match done {
         Err(e) if !matches!(e.kind(), InvalidInput | ReadOnlyFilesystem | Unsupported) => {
             Err(e).doing("reading the store")
         }
@@ -309,6 +316,8 @@ pub struct Writer<'f, F: Folder> {
 pub struct Batch {
     changes: Vec<BatchChange>,
     bytes: usize,
+    /// Each change is a write of its own. They only share the waiting for the disk.
+    own: bool,
 }
 
 struct BatchChange {
@@ -320,6 +329,15 @@ struct BatchChange {
 }
 
 impl Batch {
+    /// For lines of `load`: changes that don't belong together. If the file gets damaged later, `repair` can
+    /// go back to each of them.
+    pub fn of_lines() -> Batch {
+        Batch {
+            own: true,
+            ..Batch::default()
+        }
+    }
+
     /// With `seconds`, the key ends that long after it is written.
     pub fn put(&mut self, key: &[u8], value: &[u8], seconds: Option<u64>) {
         self.bytes += key.len() + value.len();
@@ -339,7 +357,20 @@ impl Batch {
         });
     }
 
-    /// The changes without those that a later one replaces.
+    /// Does the group have to keep each change apart?
+    fn keeps_all(&self) -> bool {
+        self.own && self.changes.len() > 1
+    }
+
+    /// What goes into the file: all of them, or without those that a later one replaces.
+    fn to_write(&self) -> Vec<&BatchChange> {
+        if self.keeps_all() {
+            self.changes.iter().collect()
+        } else {
+            self.last_ones()
+        }
+    }
+
     fn last_ones(&self) -> Vec<&BatchChange> {
         let numbers: HashMap<&[u8], usize> = self
             .changes
@@ -363,8 +394,9 @@ impl Batch {
         self.changes.is_empty()
     }
 
+    /// About so many bytes will go into the file, or fewer.
     pub fn bytes(&self) -> usize {
-        self.bytes
+        self.bytes + self.changes.len() * 24
     }
 }
 
@@ -386,9 +418,7 @@ impl<'f, F: Folder> Writer<'f, F> {
         sizes: Option<Sizes>,
     ) -> Result<Self> {
         clean_up(folder);
-        if !folder.exists(NOTE).doing("opening the store")? {
-            finish_making(folder, NOTE_TEXT).doing("making the store")?;
-        }
+        make_name_safe(folder)?;
         Ok(Writer {
             folder,
             log: Log::new(file, checked),
@@ -408,11 +438,17 @@ impl<'f, F: Folder> Writer<'f, F> {
             let file = open_data(self.folder, true)?
                 .ok_or_else(|| Error::Damaged(format!("the file {DATA} is missing")))?;
             let (checked, sizes) = check_and_measure(self.folder, &file, &mut |_| {})?;
+            make_name_safe(self.folder)?;
             self.log = Log::new(file, checked);
             self.sizes = sizes;
             self.try_again_at = 0;
         }
         Ok(())
+    }
+
+    /// How big the file is.
+    pub fn size(&self) -> u64 {
+        self.log.state().end
     }
 
     fn nothing_changed(&self) -> std::io::Result<bool> {
@@ -444,8 +480,9 @@ impl<'f, F: Folder> Writer<'f, F> {
         }
         let before = self.log.state();
         let mut group = GroupWriter::new(before);
+        group.own = batch.keeps_all();
         let now = self.folder.now();
-        for change in batch.last_ones() {
+        for change in batch.to_write() {
             let until = change
                 .seconds
                 .map(|s| now.saturating_add(s.saturating_mul(1000)));
@@ -517,11 +554,22 @@ impl<'f, F: Folder> Writer<'f, F> {
     }
 }
 
-/// A `compact` that was stopped leaves its new file behind. Nobody needs it, but it takes room.
-fn clean_up<F: Folder>(folder: &F) {
-    if let Ok(true) = folder.exists(NEW_DATA) {
-        let _ = folder.remove(NEW_DATA);
+/// A `compact` or `repair` that was stopped leaves its new file behind. Nobody needs it once the store is
+/// known to be fine, but it takes room.
+pub(crate) fn clean_up<F: Folder>(folder: &F) {
+    for name in [NEW_DATA, REPAIRED] {
+        if let Ok(true) = folder.exists(name) {
+            let _ = folder.remove(name);
+        }
     }
+}
+
+/// Without the note, somebody was stopped who put the data file there, and its name may not be safe yet.
+fn make_name_safe<F: Folder>(folder: &F) -> Result<()> {
+    if !folder.exists(NOTE).doing("opening the store")? {
+        finish_making(folder, NOTE_TEXT).doing("making the store")?;
+    }
+    Ok(())
 }
 
 /// The file that a new one comes in place of. The new one gets the same rights, and the same owner as
@@ -605,7 +653,7 @@ fn fill_new_file<F: Folder>(
     let first = group.state(1, writes);
     let (bytes, at) = group.take();
     file.write_at(&bytes, at).doing(DOING)?;
-    file.write_at(&format::head(kind.format, first), 0)
+    file.write_at(&format::head(kind.format, State::EMPTY, first), 0)
         .doing(DOING)?;
     file.sync().doing(DOING)?;
     let checked = format::check(&file, kind.format, &mut |_| {})?;

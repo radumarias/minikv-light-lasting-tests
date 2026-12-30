@@ -21,7 +21,7 @@ cargo test --workspace -q --lib --bins --test program
 # The tests with groups of real nodes mostly wait, so many of them run at once, and others beside them.
 cargo test -q --test nodes -- --test-threads=12 &
 running+=($!)
-cargo test -q --test power --test group --test journal &
+cargo test -q --test power --test repair --test group --test journal &
 running+=($!)
 all_green
 if [[ -d fuzz ]]; then

@@ -32,7 +32,8 @@ impl fmt::Display for Error {
             Error::Usage(what) => write!(f, "{what}"),
             Error::Damaged(what) => write!(
                 f,
-                "the store is damaged: {what}. Nothing was changed; put back a backup of the folder"
+                "the store is damaged: {what}. Nothing was changed. The command repair keeps the writes before \
+                 the damage, or put back a backup of the folder"
             ),
             Error::DamagedNode(what) => write!(
                 f,

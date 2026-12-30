@@ -25,6 +25,8 @@ pub trait Folder {
     /// Can everybody who could use `old` use `new` as well, as far as we can tell?
     fn same_access(&self, old: &Self::File, new: &Self::File) -> io::Result<bool>;
     fn rename(&self, from: &str, to: &str) -> io::Result<()>;
+    /// The same file gets a second name. Fails if that name is there already, and on some disks always.
+    fn link(&self, from: &str, to: &str) -> io::Result<()>;
     fn remove(&self, name: &str) -> io::Result<()>;
     /// Is `file` still the one with this name?
     fn is_current(&self, name: &str, file: &Self::File) -> io::Result<bool>;
@@ -172,6 +174,10 @@ impl Folder for RealFolder {
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         fs::rename(self.path.join(from), self.path.join(to))
+    }
+
+    fn link(&self, from: &str, to: &str) -> io::Result<()> {
+        fs::hard_link(self.path.join(from), self.path.join(to))
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {

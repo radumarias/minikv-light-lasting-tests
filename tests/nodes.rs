@@ -923,25 +923,26 @@ fn the_folder_belongs_to_the_node() {
             "{said}"
         );
     };
-    let writers: [&[&str]; 9] = [
+    let writers: [&[&str]; 10] = [
         &["swap", "milk", "2", "3"],
         &["swap", "milk", "1", "3"],
         &["put", "a", "1"],
         &["put", "a", "1", "ttl", "5"],
         &["del", "milk"],
+        &["repair"],
         &["load"],
         &["batch"],
         &["compact"],
         // The same node once more, and another one.
         &["node", "0", &group.list()],
     ];
-    writers[..6].iter().for_each(|args| refused(&group, args));
+    writers[..7].iter().for_each(|args| refused(&group, args));
     refused(&group, &["get", "milk"]);
     refused(&group, &["scan"]);
     sleep(Duration::from_millis(1500));
     (0..3).for_each(|node| group.kill(node));
     let before = fs::read(group.dir(0).join("minikv.node")).unwrap();
-    writers[..6].iter().for_each(|args| refused(&group, args));
+    writers[..7].iter().for_each(|args| refused(&group, args));
     let quiet = |out: &str| (Some(0), out.to_string(), String::new());
     assert_eq!(group.run(0, &["get", "milk"]), quiet("2\n"));
     assert_eq!(group.run(0, &["scan"]), quiet("bread\t1\nmilk\t2\n"));

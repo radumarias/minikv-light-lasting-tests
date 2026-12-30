@@ -44,7 +44,8 @@ fn act() -> impl Strategy<Value = Act> {
         1 => Just(Trouble::Full),
     ];
     prop_oneof![
-        6 => changes().prop_map(Act::Write),
+        4 => changes().prop_map(Act::Write),
+        4 => changes().prop_map(Act::Lines),
         3 => (a_key(), prop::option::weighted(0.2, a_value()), a_value())
             .prop_map(|(key, old, new)| Act::If { key, old, new }),
         2 => Just(Act::Compact),
@@ -244,7 +245,11 @@ fn every_moment_to_stop() {
     // Counted once without a stop, then stopped at each step and in each part of a slot.
     let acts = [
         write("a", "1"),
-        Act::Write(vec![("b".into(), To::PutFor("2".into(), 1))]),
+        Act::Lines(vec![
+            ("b".into(), To::PutFor("2".into(), 1)),
+            ("b".into(), To::Del),
+            ("b".into(), To::PutFor("3".into(), 1)),
+        ]),
         Act::Clock(1000),
         Act::Compact,
         write("a", "3"),

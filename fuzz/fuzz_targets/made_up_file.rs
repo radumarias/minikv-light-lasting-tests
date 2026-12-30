@@ -8,6 +8,7 @@ use libfuzzer_sys::fuzz_target;
 use minikv::crc;
 use minikv::error::Error;
 use minikv::format::{State, LOG_START, NAME, STATE_LEN};
+use minikv::repair::repair;
 use minikv::store::DATA;
 use minikv_testkit::{batch_of, Model, Seen, Sim, To};
 
@@ -24,6 +25,11 @@ enum Part {
     },
     Del {
         key: Vec<u8>,
+    },
+    /// A `put` that is a write of its own, like a line of `load`.
+    Own {
+        key: Vec<u8>,
+        value: Vec<u8>,
     },
     /// How far the two numbers are from the right ones.
     End {
@@ -54,6 +60,14 @@ fuzz_target!(|made: Made| {
         match part {
             Part::Put { key, value } => {
                 log.push(1);
+                log.extend_from_slice(&(key.len() as u16).to_le_bytes());
+                log.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                log.extend_from_slice(key);
+                log.extend_from_slice(value);
+                changes += 1;
+            }
+            Part::Own { key, value } => {
+                log.push(9);
                 log.extend_from_slice(&(key.len() as u16).to_le_bytes());
                 log.extend_from_slice(&(value.len() as u32).to_le_bytes());
                 log.extend_from_slice(key);
@@ -116,8 +130,20 @@ fuzz_target!(|made: Made| {
     file.extend(&made.tail);
 
     let sim = Sim::default();
-    sim.put(DATA, file);
-    match Seen::read(&sim) {
+    sim.put(DATA, file.clone());
+    let mut read = Seen::read(&sim);
+    if matches!(read, Err(Error::Damaged(_))) {
+        match repair(&sim) {
+            Ok(done) => {
+                read = Seen::read(&sim);
+                assert_eq!(read.as_ref().unwrap().writes, done.writes);
+                assert!(sim.read("minikv.data.damaged-1") == Some(file));
+            }
+            Err(Error::Refused(_)) => assert_eq!(sim.all().len(), 1),
+            Err(e) => panic!("{e}"),
+        }
+    }
+    match read {
         Ok(mut seen) => {
             let change = (b"k".to_vec(), To::Put(b"v".to_vec()));
             let batch = batch_of(&sim, &[change], &mut Model::default());

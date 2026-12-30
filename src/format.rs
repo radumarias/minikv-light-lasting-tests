@@ -23,9 +23,14 @@
 //! A group holds only the last change of each key. Its End counts the others too, so the number of
 //! writes can grow by more than there are changes in the group.
 //!
+//! Lines of `load` that are written together are a group too, but each of them is a write of its own,
+//! with its own number. Such a change carries the mark [`OWN`], and the group has all of them, also those
+//! that a later one replaces. So [`salvage`] can go back to each single one. A group without the mark is
+//! there whole or not at all: a `batch`, or anything from before there was the mark.
+//!
 //! A `put` whose key ends by itself is an entry of its own kind, which says when that is. Files from
-//! before there was such a kind are right files. A minikv from that time calls a file with such an
-//! entry damaged, and leaves it alone.
+//! before there was such a kind, or the mark, are right files. A minikv from that time calls a file with
+//! such an entry damaged, and leaves it alone.
 
 use crate::crc;
 use crate::error::{Doing, Error, Result};
@@ -49,6 +54,8 @@ const PUT: u8 = 1;
 const DEL: u8 = 2;
 const END: u8 = 3;
 const PUT_UNTIL: u8 = 4;
+/// Added to the kind of a change that is a write of its own, whatever else is in its group.
+const OWN: u8 = 8;
 const CHECK_LEN: usize = 8;
 const END_LEN: usize = 1 + 8 + 8 + CHECK_LEN;
 
@@ -109,11 +116,11 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
 }
 
-/// Everything in front of the log, for a file with one group.
-pub fn head(name: &Name, first: State) -> Vec<u8> {
+/// Everything in front of the log, for a new file. `before` is the state one group earlier.
+pub fn head(name: &Name, before: State, state: State) -> Vec<u8> {
     let mut head = vec![0; LOG_START as usize];
     head[..name.len()].copy_from_slice(name);
-    for state in [State::EMPTY, first] {
+    for state in [before, state] {
         head[state.slot_at() as usize..][..STATE_LEN].copy_from_slice(&state.to_bytes());
     }
     head
@@ -122,6 +129,8 @@ pub fn head(name: &Name, first: State) -> Vec<u8> {
 /// Turns changes into the bytes of a group.
 pub struct GroupWriter {
     pub bytes: Vec<u8>,
+    /// Each of the changes is a write of its own.
+    pub own: bool,
     /// Where `bytes` go in the file.
     at: u64,
     check: u64,
@@ -131,6 +140,7 @@ impl GroupWriter {
     pub fn new(before: State) -> GroupWriter {
         GroupWriter {
             bytes: Vec::new(),
+            own: false,
             at: before.end,
             check: before.check,
         }
@@ -148,11 +158,12 @@ impl GroupWriter {
     pub fn change(&mut self, key: &[u8], value: Option<&[u8]>, until: Option<Time>) -> Place {
         assert!((1..=MAX_KEY).contains(&key.len()));
         let (from, check_before) = (self.bytes.len(), self.check);
-        self.bytes.push(match (value, until) {
+        let kind = match (value, until) {
             (None, _) => DEL,
             (Some(_), None) => PUT,
             (Some(_), Some(_)) => PUT_UNTIL,
-        });
+        };
+        self.bytes.push(if self.own { kind | OWN } else { kind });
         self.bytes
             .extend_from_slice(&(key.len() as u16).to_le_bytes());
         if let Some(value) = value {
@@ -204,6 +215,8 @@ pub struct Change<'a> {
     pub key: &'a [u8],
     pub value: Option<&'a [u8]>,
     pub place: Place,
+    /// Is it a write of its own, whatever else is in its group?
+    own: bool,
 }
 
 /// Where a change is, and all it takes to check it once more by itself.
@@ -242,7 +255,7 @@ enum Entry<'a> {
 /// How long is the entry that starts like this? `None` if none starts like this.
 fn entry_len(start: &[u8]) -> Option<usize> {
     let key_len = || Some(u16::from_le_bytes(start.get(1..3)?.try_into().ok()?) as usize);
-    let len = match *start.first()? {
+    let len = match kind_of(*start.first()?).0 {
         kind @ (PUT | PUT_UNTIL) => {
             let value_len = u32::from_le_bytes(start.get(3..7)?.try_into().ok()?) as usize;
             if value_len > MAX_VALUE {
@@ -252,10 +265,15 @@ fn entry_len(start: &[u8]) -> Option<usize> {
             1 + 2 + 4 + until_len + key_len()? + value_len + CHECK_LEN
         }
         DEL => 1 + 2 + key_len()? + CHECK_LEN,
-        END => return Some(END_LEN),
+        END if start[0] == END => return Some(END_LEN),
         _ => return None,
     };
     (1..=MAX_KEY).contains(&key_len()?).then_some(len)
+}
+
+/// The kind without the mark, and whether the mark is there.
+fn kind_of(byte: u8) -> (u8, bool) {
+    (byte & !OWN, byte & OWN != 0)
 }
 
 /// Checks the bytes of one whole entry, and takes it apart.
@@ -265,12 +283,13 @@ fn entry(bytes: &[u8], at: u64, check_before: u64) -> Option<(Entry<'_>, u64)> {
     if check.to_le_bytes() != stored || entry_len(body)? != bytes.len() {
         return None;
     }
-    if body[0] == END {
+    let (kind, own) = kind_of(body[0]);
+    if kind == END {
         let (groups, writes) = (u64_at(body, 1), u64_at(body, 9));
         return Some((Entry::End { groups, writes }, check));
     }
     let key_len = u16::from_le_bytes([body[1], body[2]]) as usize;
-    let (key_at, until) = match body[0] {
+    let (key_at, until) = match kind {
         PUT => (7, None),
         PUT_UNTIL => (15, Some(u64_at(body, 7))),
         _ => (3, None),
@@ -278,13 +297,14 @@ fn entry(bytes: &[u8], at: u64, check_before: u64) -> Option<(Entry<'_>, u64)> {
     let (key, value) = body[key_at..].split_at(key_len);
     let change = Change {
         key,
-        value: (body[0] != DEL).then_some(value),
+        value: (kind != DEL).then_some(value),
         place: Place {
             until,
             at,
             len: bytes.len() as u32,
             check_before,
         },
+        own,
     };
     Some((Entry::Change(change), check))
 }
@@ -319,6 +339,9 @@ pub struct LogReader<'f, F> {
     buf: Vec<u8>,
     from: usize,
     to: usize,
+    /// As far as the last group could be read, if each of its changes is a write of its own: what the
+    /// state would be if the group ended there. `None` if not one of them could be read.
+    own_writes: Option<State>,
 }
 
 impl<'f, F: DataFile> LogReader<'f, F> {
@@ -330,6 +353,7 @@ impl<'f, F: DataFile> LogReader<'f, F> {
             buf: vec![0; 256 * 1024],
             from: 0,
             to: 0,
+            own_writes: None,
         }
     }
 
@@ -359,6 +383,18 @@ impl<'f, F: DataFile> LogReader<'f, F> {
         before: State,
         visit: &mut dyn FnMut(Change<'_>),
     ) -> Result<Option<State>> {
+        let mut own_writes = None;
+        let state = self.group_and_own(before, &mut own_writes, visit);
+        self.own_writes = own_writes;
+        state
+    }
+
+    fn group_and_own(
+        &mut self,
+        before: State,
+        own_writes: &mut Option<State>,
+        visit: &mut dyn FnMut(Change<'_>),
+    ) -> Result<Option<State>> {
         let mut check = before.check;
         let mut changes = 0;
         loop {
@@ -376,7 +412,22 @@ impl<'f, F: DataFile> LogReader<'f, F> {
             check = check_after;
             let end = match entry {
                 Entry::Change(change) => {
+                    // All of a group have the mark, or none.
+                    if changes > 0 && change.own != own_writes.is_some() {
+                        return Ok(None);
+                    }
                     changes += 1;
+                    if change.own {
+                        let Some(writes) = before.writes.checked_add(changes) else {
+                            return Ok(None);
+                        };
+                        *own_writes = Some(State {
+                            groups: before.groups + 1,
+                            writes,
+                            end: at + len as u64,
+                            check,
+                        });
+                    }
                     visit(change);
                     None
                 }
@@ -386,8 +437,11 @@ impl<'f, F: DataFile> LogReader<'f, F> {
             self.at += len as u64;
             if let Some((groups, writes)) = end {
                 let least = before.writes.checked_add(changes);
-                let fits =
-                    groups == before.groups + 1 && least.is_some_and(|least| writes >= least);
+                let fits = groups == before.groups + 1
+                    && match own_writes {
+                        Some(own) => writes == own.writes,
+                        None => least.is_some_and(|least| writes >= least),
+                    };
                 return Ok(fits.then_some(State {
                     groups,
                     writes,
@@ -422,6 +476,7 @@ pub fn check<F: DataFile>(
         return Err(Error::Damaged("the file doesn't start like a store".into()));
     }
     let slot = |i: u64| &head[slot_at(i) as usize..][..STATE_LEN];
+    let slots = states_in(&head);
     let used = [0..name.len(), slot_range(0), slot_range(1)];
     let blank = |i: usize| head[i] == 0 || used.iter().any(|r| r.contains(&i));
     if got < head.len() || !(0..head.len()).all(blank) {
@@ -430,9 +485,9 @@ pub fn check<F: DataFile>(
         ));
     }
 
-    let newest = [0, 1]
+    let newest = slots
         .into_iter()
-        .filter_map(|i| State::from_bytes(slot(i)).filter(|s| s.groups % 2 == i))
+        .flatten()
         .max_by_key(|s| s.groups)
         .filter(|s| s.groups > 0)
         .ok_or_else(|| Error::Damaged("the file no longer says how far it goes".into()))?;
@@ -486,6 +541,14 @@ pub fn check<F: DataFile>(
     })
 }
 
+/// What the two slots say, as far as they are right.
+fn states_in(head: &[u8]) -> [Option<State>; 2] {
+    [0, 1].map(|i| {
+        let bytes = &head[slot_range(i)];
+        State::from_bytes(bytes).filter(|s| s.groups % 2 == i)
+    })
+}
+
 fn slot_range(slot: u64) -> std::ops::Range<usize> {
     let at = slot_at(slot) as usize;
     at..at + STATE_LEN
@@ -495,4 +558,87 @@ fn slot_range(slot: u64) -> std::ops::Range<usize> {
 fn cut_off(bytes: &[u8], new: &[u8], old: &[u8]) -> bool {
     let done = bytes.iter().zip(new).take_while(|(a, b)| a == b).count();
     bytes[done..] == old[done..]
+}
+
+/// What a damaged file can still give.
+#[derive(Debug)]
+pub struct Salvage {
+    /// The writes in front of the damage. `None` if not even the start of the log is known for sure.
+    pub good: Option<GoodPart>,
+    /// The number of the last write that was promised, as far as the slots still say.
+    pub promised: Promised,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Promised {
+    Exactly(u64),
+    /// One of the slots is damaged, and it may have been the newer one.
+    AtLeast(u64),
+    Unknown,
+}
+
+/// The right start of a log, and how to make a whole log of it.
+#[derive(Debug)]
+pub struct GoodPart {
+    pub state: State,
+    /// The state one group earlier.
+    pub before: State,
+    /// Not everything up to `state.end` stands in the file like that: these bytes go to these places.
+    pub instead: Vec<(u64, Vec<u8>)>,
+}
+
+/// Reads a damaged file up to the first write that is damaged.
+pub fn salvage<F: DataFile>(file: &F) -> Result<Salvage> {
+    let mut head = vec![0; LOG_START as usize];
+    file.read_at(&mut head, 0).doing("reading the store")?;
+    let slots = states_in(&head);
+    let last = slots.iter().flatten().map(|state| state.writes).max();
+    let promised = match (last, slots) {
+        (Some(last), [Some(_), Some(_)]) => Promised::Exactly(last),
+        (Some(last), _) => Promised::AtLeast(last),
+        (None, _) => Promised::Unknown,
+    };
+    let size = file.size().doing("reading the store")?;
+    let good = good_part(file, size, slots)?;
+    Ok(Salvage { good, promised })
+}
+
+fn good_part<F: DataFile>(
+    file: &F,
+    size: u64,
+    slots: [Option<State>; 2],
+) -> Result<Option<GoodPart>> {
+    let mut log = LogReader::new(file, LOG_START, size);
+    let mut instead = Vec::new();
+    let mut before = State::EMPTY;
+    // If the first group is damaged, what `compact` kept may be lost. But if there never was a `compact`,
+    // that group has nothing in it, and always the same bytes. Then the next change can only be right
+    // behind exactly these.
+    let first = log.group(before, &mut |_| {})?;
+    let first_is_right = first.is_some();
+    let mut state = first.unwrap_or_else(|| {
+        let mut empty = GroupWriter::new(State::EMPTY);
+        empty.end(1, 0);
+        let state = empty.state(1, 0);
+        instead.push((LOG_START, empty.bytes));
+        state
+    });
+    let first = state;
+    let mut log = LogReader::new(file, first.end, size);
+    while let Some(next) = log.group(state, &mut |_| {})? {
+        (before, state) = (state, next);
+    }
+    if let Some(own) = log.own_writes {
+        // Some lines of a `load`. The group ends behind the last one that is right.
+        let mut group = GroupWriter::new(own);
+        group.end(own.groups, own.writes);
+        (before, state) = (state, group.state(own.groups, own.writes));
+        instead.push((own.end, group.bytes));
+    }
+    let sure = first_is_right || state != first || slots.contains(&Some(first));
+    Ok(sure.then_some(GoodPart {
+        state,
+        before,
+        instead,
+    }))
 }

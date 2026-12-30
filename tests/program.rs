@@ -588,11 +588,144 @@ fn damage_ends_with_3_and_changes_nothing() {
     }
 }
 
+/// What `repair` prints, its exit code, and whether it says something to people.
+fn repair(shop: &Shop) -> (i32, String, String) {
+    let output = shop.command(&[b"repair"]).output().unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    let code = output.status.code().unwrap();
+    (code, text(output.stdout), text(output.stderr))
+}
+
+/// Changes one byte where this text stands for the last time in the data file. Gives the whole damaged file.
+fn damage(shop: &Shop, text: &str) -> Vec<u8> {
+    let mut bytes = fs::read(shop.data()).unwrap();
+    let at = bytes
+        .windows(text.len())
+        .rposition(|w| w == text.as_bytes());
+    bytes[at.unwrap()] ^= 1;
+    fs::write(shop.data(), &bytes).unwrap();
+    bytes
+}
+
+fn names(shop: &Shop) -> Vec<String> {
+    let files = fs::read_dir(&shop.dir).unwrap();
+    let mut names: Vec<String> = files
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The user's example: ten writes, and the seventh is damaged.
+#[test]
+fn repair_keeps_what_is_before_the_damage() {
+    let ways: [fn(&Shop); 2] = [
+        |shop| {
+            for i in 1..=10 {
+                assert_eq!(shop.say(&format!("put k{} v-{i}", i % 3)).0, 0);
+            }
+        },
+        |shop| {
+            let lines: String = (1..=10)
+                .map(|i| format!("put k{} v-{i}\n", i % 3))
+                .collect();
+            assert_eq!(shop.load(lines.as_bytes()), (0, oks(1..=10).into()));
+        },
+    ];
+    for make in ways {
+        let shop = shop();
+        make(&shop);
+        let fine = fs::read(shop.data()).unwrap();
+        assert_eq!(repair(&shop), (0, "ok 10\n".into(), "".into()));
+        assert_eq!(fs::read(shop.data()).unwrap(), fine);
+        assert_eq!(names(&shop), ["minikv.data", "minikv.note"]);
+
+        let mode = |name| {
+            fs::metadata(shop.dir.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        fs::set_permissions(shop.data(), fs::Permissions::from_mode(0o640)).unwrap();
+        let first = damage(&shop, "v-7");
+        assert_eq!(shop.say("get k1").0, 3);
+        let (code, out, message) = repair(&shop);
+        assert_eq!((code, out.as_str()), (0, "ok 6\n"));
+        assert_eq!(message.lines().count(), 1);
+        for part in ["writes from 7 to 10", "minikv.data.damaged-1"] {
+            assert!(message.contains(part), "{message}");
+        }
+        assert_eq!(mode("minikv.data"), 0o640);
+        assert_eq!(shop.say("scan"), ok("k0\tv-6\nk1\tv-4\nk2\tv-5\n"));
+        assert_eq!(shop.say("put k1 again"), ok("ok 7\n"));
+        assert_eq!(repair(&shop), (0, "ok 7\n".into(), "".into()));
+
+        // Once more. What the first repair put away stays.
+        let second = damage(&shop, "v-3");
+        assert_eq!(repair(&shop).1, "ok 2\n");
+        assert_eq!(shop.say("scan"), ok("k1\tv-1\nk2\tv-2\n"));
+        assert_eq!(shop.say("compact"), ok("ok 2\n"));
+        for (name, bytes) in [
+            ("minikv.data.damaged-1", first),
+            ("minikv.data.damaged-2", second),
+        ] {
+            assert_eq!(fs::read(shop.dir.join(name)).unwrap(), bytes);
+        }
+        assert_eq!(names(&shop).len(), 4);
+    }
+}
+
+#[test]
+fn repair_takes_a_batch_as_a_whole() {
+    let shop = shop();
+    shop.say("put a 1");
+    assert_eq!(shop.batch(b"put b 2\nput c 3\nput d last\n"), ok("ok 4\n"));
+    damage(&shop, "last");
+    assert_eq!(repair(&shop).1, "ok 1\n");
+    assert_eq!(shop.say("scan"), ok("a\t1\n"));
+}
+
+#[test]
+fn where_repair_can_do_nothing() {
+    let shop = shop();
+    assert_eq!(shop.say("repair"), (3, "".into()));
+    assert!(!shop.dir.exists());
+    fs::create_dir(&shop.dir).unwrap();
+    assert_eq!(shop.say("repair"), (3, "".into()));
+    assert!(names(&shop).is_empty());
+    assert_eq!(shop.say("repair now"), (2, "".into()));
+
+    // What `compact` left is damaged itself.
+    shop.load(b"put a 1\nput b two\ncompact\nput c 3\n");
+    let bytes = damage(&shop, "two");
+    assert_eq!(shop.say("repair"), (3, "".into()));
+    assert_eq!(fs::read(shop.data()).unwrap(), bytes);
+    assert_eq!(names(&shop), ["minikv.data", "minikv.note"]);
+    fs::remove_file(shop.data()).unwrap();
+    assert_eq!(shop.say("repair"), (3, "".into()));
+    assert_eq!(names(&shop), ["minikv.note"]);
+}
+
+#[test]
+fn repair_on_a_full_disk() {
+    let shop = shop();
+    let value = "v".repeat(10_000);
+    for i in 1..=8 {
+        shop.say(&format!("put k{i} {value}{i}"));
+    }
+    let bytes = damage(&shop, "v8");
+    assert_eq!(answer(with_little_room(&shop.dir, "repair")), (3, vec![]));
+    assert_eq!(fs::read(shop.data()).unwrap(), bytes);
+    assert_eq!(names(&shop), ["minikv.data", "minikv.note"]);
+    assert_eq!(repair(&shop).1, "ok 7\n");
+}
+
 #[test]
 fn a_file_where_the_folder_should_be() {
     let shop = shop();
     fs::write(&shop.dir, "mine").unwrap();
-    for say in ["get a", "scan", "put a 1", "load", "swap a 1 2"] {
+    for say in ["get a", "scan", "put a 1", "load", "swap a 1 2", "repair"] {
         assert_eq!(shop.say(say), (3, "".into()), "{say}");
     }
     assert_eq!(fs::read_to_string(&shop.dir).unwrap(), "mine");
@@ -691,7 +824,7 @@ fn every_sync_comes_before_the_ok() {
             .args([
                 "-y",
                 "-e",
-                "trace=pwrite64,fsync,fdatasync,rename,write",
+                "trace=pwrite64,fsync,fdatasync,rename,link,linkat,unlink,write",
                 "-o",
             ])
             .arg(&trace)
@@ -711,6 +844,8 @@ fn every_sync_comes_before_the_ok() {
                 ("pwrite64", file) => format!("write {file}"),
                 ("fsync" | "fdatasync", file) => format!("sync {file}"),
                 ("rename", _) => "rename".into(),
+                ("link" | "linkat", _) => "link".into(),
+                ("unlink", _) => "unlink".into(),
                 ("write", _) => "ok".into(),
                 _ => continue,
             };
@@ -764,6 +899,20 @@ fn every_sync_comes_before_the_ok() {
         steps("batch"),
         ["write minikv.data", "sync minikv.data", "ok"]
     );
+    damage(&shop, "a");
+    let steps_of_repair = steps("repair");
+    let repair = [
+        "link",
+        "write minikv.data.repaired",
+        "sync minikv.data.repaired",
+        "unlink",
+        "sync shop",
+        "rename",
+        "sync shop",
+        &above,
+    ];
+    assert_eq!(steps_of_repair[..8], repair);
+    assert_eq!(steps("repair"), ["sync minikv.data", "sync shop", "ok"]);
 }
 
 /// A limit on the size of files acts like a full disk.
