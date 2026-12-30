@@ -11,9 +11,11 @@ use crate::store::{self, Batch, Writer};
 
 const PRINTING: &str = "printing the answer";
 
-const USAGE: &str = "minikv <dir> put K V [ttl SECONDS] | del K | get K | scan | compact | load
+const USAGE: &str =
+    "minikv <dir> put K V [ttl SECONDS] | del K | get K | scan | compact | load | batch
 K has 1 to 1024 bytes, V has 0 to 1000000 bytes, SECONDS is a whole number from 1 to 1000000000.
-load reads lines from stdin: put K V, put K V ttl SECONDS, del K or compact.";
+load reads lines from stdin: put K V, put K V ttl SECONDS, del K or compact.
+batch reads such lines too, but no compact, and makes all of these changes at once.";
 
 /// The longest right line for `load`.
 const MAX_LINE: usize =
@@ -24,6 +26,9 @@ const MAX_SECONDS: u64 = 1_000_000_000;
 /// `load` writes this much together at most.
 const BATCH_BYTES: usize = 8 << 20;
 const BATCH_LINES: usize = 100_000;
+/// More than this is refused by `batch`, which has to hold all of it in memory.
+const MAX_BATCH_BYTES: u64 = 100_000_000;
+const MAX_BATCH_LINES: usize = 1_000_000;
 
 /// Runs the command of this process and gives its exit code.
 pub fn main() -> u8 {
@@ -71,6 +76,11 @@ fn run(args: &[OsString]) -> Result<u8> {
             let folder = open_or_make(dir)?;
             load(&folder, &mut io::stdin().lock(), &mut out)?;
             Ok(0)
+        }
+        [b"batch"] => {
+            // Nothing is touched before the last line is there: no folder, no lock.
+            let batch = read_batch(&mut io::stdin().lock())?;
+            change(dir, &mut out, |writer| writer.write(&batch))
         }
         [b"get", key] => {
             sizes_fit(key, b"")?;
@@ -230,6 +240,8 @@ struct Lines<'r> {
     /// No line break in front of this.
     searched: usize,
     ended: bool,
+    /// So many bytes came in so far.
+    came: u64,
 }
 
 enum Next {
@@ -249,6 +261,7 @@ impl<'r> Lines<'r> {
             to: 0,
             searched: 0,
             ended: false,
+            came: 0,
         }
     }
 
@@ -286,12 +299,48 @@ impl<'r> Lines<'r> {
             match self.input.read(&mut self.buf[self.to..]) {
                 Ok(n) => {
                     self.to += n;
+                    self.came += n as u64;
                     self.ended = n == 0;
                     return Ok(());
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => return Err(e).doing("reading the lines for load"),
             }
+        }
+    }
+}
+
+/// Reads all changes that belong together, until the input ends.
+pub fn read_batch(input: &mut dyn Read) -> Result<Batch> {
+    let too_big = |what: &str| Error::Usage(format!("{what}, so nothing was changed"));
+    let mut lines = Lines::new(input);
+    let mut batch = Batch::default();
+    loop {
+        match lines.next() {
+            Next::Line(range) => {
+                let number = batch.len() + 1;
+                let wrong = |why| {
+                    let what = format!("line {number} is wrong, so nothing was changed: {why}");
+                    Error::Usage(what)
+                };
+                match parse_line(&lines.buf[range]).map_err(|e| wrong(e.to_string()))? {
+                    Line::Put(key, value, seconds) => batch.put(key, value, seconds),
+                    Line::Del(key) => batch.del(key),
+                    Line::Compact => return Err(wrong("a batch can't have a compact".into())),
+                }
+                if batch.len() > MAX_BATCH_LINES {
+                    let what = format!("a batch has at most {MAX_BATCH_LINES} lines");
+                    return Err(too_big(&what));
+                }
+            }
+            Next::Wait => {
+                lines.read_more()?;
+                if lines.came > MAX_BATCH_BYTES {
+                    let what = format!("a batch has at most {MAX_BATCH_BYTES} bytes");
+                    return Err(too_big(&what));
+                }
+            }
+            Next::End => return Ok(batch),
         }
     }
 }

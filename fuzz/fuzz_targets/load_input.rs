@@ -1,11 +1,12 @@
-//! Any bytes as the input of `load`, in pieces of any size: the answers and the store must be what a
-//! second, much simpler reading of the same lines says.
+//! Any bytes as the input of `load` and of `batch`, in pieces of any size: the answers and the store
+//! must be what a second, much simpler reading of the same lines says.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use minikv::cli;
 use minikv::error::Error;
 use minikv::folder::Folder;
+use minikv::store::Writer;
 use minikv_testkit::{batch_of, Model, Seen, Sim, To};
 use std::io::Read;
 
@@ -71,6 +72,7 @@ fuzz_target!(|data: (Vec<u8>, &[u8])| {
     let mut model = Model::default();
     let mut answers = String::new();
     let mut code = 0;
+    let mut compacts = 0;
     let mut lines: Vec<&[u8]> = input.split(|&b| b == b'\n').collect();
     if lines.last().is_some_and(|l| l.is_empty()) {
         lines.pop();
@@ -84,7 +86,10 @@ fuzz_target!(|data: (Vec<u8>, &[u8])| {
             Some(Some((key, to))) => {
                 batch_of(&sim, &[(key, to)], &mut model);
             }
-            Some(None) => model.compact(sim.now()),
+            Some(None) => {
+                compacts += 1;
+                model.compact(sim.now());
+            }
         }
         answers += &format!("ok {}\n", model.writes);
     }
@@ -92,7 +97,7 @@ fuzz_target!(|data: (Vec<u8>, &[u8])| {
     let mut out = Vec::new();
     let mut pieces = Pieces {
         rest: input,
-        sizes,
+        sizes: sizes.clone(),
         turn: 0,
     };
     let ended = cli::load(&sim, &mut pieces, &mut out);
@@ -103,4 +108,21 @@ fuzz_target!(|data: (Vec<u8>, &[u8])| {
     assert_eq!(String::from_utf8(out).unwrap(), answers);
     assert_eq!(Seen::read(&sim).unwrap(), model.seen(&sim));
     model.check_all_ends(&sim);
+
+    // The same lines as a batch: all of it, or nothing.
+    let mut pieces = Pieces {
+        rest: input,
+        sizes,
+        turn: 0,
+    };
+    let batch = cli::read_batch(&mut pieces);
+    if code == 0 && compacts == 0 {
+        let sim = Sim::default();
+        let mut writer = Writer::open(&sim).unwrap();
+        writer.write(&batch.unwrap()).unwrap();
+        assert_eq!(writer.writes(), model.writes);
+        assert_eq!(Seen::read(&sim).unwrap(), model.seen(&sim));
+    } else {
+        assert!(matches!(batch, Err(Error::Usage(_))));
+    }
 });

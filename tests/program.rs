@@ -45,8 +45,17 @@ impl Shop {
     }
 
     fn load(&self, input: &[u8]) -> (i32, Vec<u8>) {
+        self.feed(b"load", input)
+    }
+
+    fn batch(&self, input: &[u8]) -> (i32, String) {
+        let (code, out) = self.feed(b"batch", input);
+        (code, String::from_utf8(out).unwrap())
+    }
+
+    fn feed(&self, command: &[u8], input: &[u8]) -> (i32, Vec<u8>) {
         let mut child = self
-            .command(&[b"load"])
+            .command(&[command])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -111,7 +120,12 @@ fn reading_makes_no_folder() {
 
 #[test]
 fn every_writer_makes_the_folder() {
-    for (say, answer) in [("del a", "ok 1\n"), ("compact", "ok 0\n"), ("load", "")] {
+    for (say, answer) in [
+        ("del a", "ok 1\n"),
+        ("compact", "ok 0\n"),
+        ("load", ""),
+        ("batch", "ok 0\n"),
+    ] {
         let shop = shop();
         assert_eq!(shop.say(say), ok(answer));
         assert!(shop.data().exists());
@@ -172,6 +186,7 @@ fn wrong_commands_do_nothing() {
         &[b"scan", b"a"],
         &[b"compact", b"a"],
         &[b"load", b"a"],
+        &[b"batch", b"a"],
         &[b"PUT", b"a", b"b"],
         &[b""],
     ];
@@ -439,7 +454,7 @@ fn damage_ends_with_3_and_changes_nothing() {
     bytes[at] ^= 4;
     fs::write(shop.data(), &bytes).unwrap();
     for say in [
-        "get a", "get x", "scan", "put a 1", "del a", "compact", "load",
+        "get a", "get x", "scan", "put a 1", "del a", "compact", "load", "batch",
     ] {
         assert_eq!(shop.say(say), (3, "".into()), "{say}");
         assert_eq!(fs::read(shop.data()).unwrap(), bytes);
@@ -559,6 +574,7 @@ fn every_sync_comes_before_the_ok() {
             .arg(PROGRAM)
             .arg(&shop.dir)
             .args(say.split(' '))
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .status()
             .unwrap();
@@ -618,6 +634,11 @@ fn every_sync_comes_before_the_ok() {
     ];
     assert_eq!(steps("compact"), compact);
     assert_eq!(steps("del a"), [&["sync shop"][..], &change].concat());
+    // A batch without lines says ok for the write before it, so it makes sure of that one.
+    assert_eq!(
+        steps("batch"),
+        ["write minikv.data", "sync minikv.data", "ok"]
+    );
 }
 
 /// A limit on the size of files acts like a full disk.
@@ -812,4 +833,179 @@ fn a_store_from_before_keeps_working() {
     assert_eq!(shop.say("compact"), ok("ok 9\n"));
     let list = "eggs\t6\nnote\tsee ttl 60\nsession\tanna\ntea\t\n";
     assert_eq!(shop.say("scan"), ok(list));
+}
+
+#[test]
+fn a_batch() {
+    let shop = shop();
+    assert_eq!(shop.say("put old:7 anna"), ok("ok 1\n"));
+    assert_eq!(shop.batch(b"del old:7\nput new:7 anna\n"), ok("ok 3\n"));
+    assert_eq!(shop.say("scan"), ok("new:7\tanna\n"));
+    // The later line counts, and the last one needs no line break.
+    let input = b"put a 1\ndel a\nput b 1\nput a two  words\ndel b\nput c x ttl 900\nput d  ttl 5s";
+    assert_eq!(shop.batch(input), ok("ok 10\n"));
+    let list = "a\ttwo  words\nc\tx\nd\t ttl 5s\nnew:7\tanna\n";
+    assert_eq!(shop.say("scan"), ok(list));
+    assert_eq!(shop.batch(b""), ok("ok 10\n"));
+    assert_eq!(shop.say("scan"), ok(list));
+    assert_eq!(shop.say("put e 1"), ok("ok 11\n"));
+}
+
+#[test]
+fn a_batch_with_a_wrong_line_does_nothing() {
+    let long_put = format!("put {} 1", "k".repeat(1025));
+    let long_value = format!("put k {}", "v".repeat(1_000_001));
+    for wrong in [
+        "",
+        "compact",
+        "put a",
+        "del a b",
+        "put a 1 ttl 0",
+        "get a",
+        "put a 1\0\nx",
+        &long_put,
+        &long_value,
+    ] {
+        let shop = shop();
+        for input in [
+            format!("{wrong}\nput x 1\n"),
+            format!("put x 1\ndel y\n{wrong}\nput z 3\n"),
+            format!("put x 1\n{wrong}\n"),
+        ] {
+            assert_eq!(shop.batch(input.as_bytes()), (2, "".into()));
+            assert!(!shop.dir.exists());
+        }
+        shop.say("put y 1");
+        let bytes = fs::read(shop.data()).unwrap();
+        let input = format!("put x 1\ndel y\n{wrong}\n");
+        assert_eq!(shop.batch(input.as_bytes()), (2, "".into()));
+        assert_eq!(fs::read(shop.data()).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn a_big_batch() {
+    let shop = shop();
+    // Far more than what load writes together.
+    let value = "v".repeat(990);
+    let lines: String = (0..20_000)
+        .map(|i| format!("put key{i:05} {value}\n"))
+        .collect();
+    assert_eq!(shop.batch(lines.as_bytes()), ok("ok 20000\n"));
+    assert_eq!(shop.say("scan").1.len(), 20_000 * 1000);
+    // Too many lines, and too many bytes.
+    let lines = "del key00001\n".repeat(1_000_001);
+    assert_eq!(shop.batch(lines.as_bytes()), (2, "".into()));
+    let line = format!("put key00001 {}\n", "x".repeat(1_000_000));
+    assert_eq!(shop.batch(line.repeat(100).as_bytes()), (2, "".into()));
+    assert_eq!(shop.say("get key00001"), ok(&format!("{value}\n")));
+    assert_eq!(shop.say("compact"), ok("ok 20000\n"));
+}
+
+#[test]
+fn a_batch_waits_for_its_end_and_holds_nobody_up() {
+    let shop = shop();
+    shop.say("put a 1");
+    let mut child = shop
+        .command(&[b"batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"put a 2\nput b 2\n").unwrap();
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(shop.say("scan"), ok("a\t1\n"));
+    assert_eq!(shop.say("put a 3"), ok("ok 2\n"));
+    assert_eq!(shop.say("compact"), ok("ok 2\n"));
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(answer(output), (0, b"ok 4\n".to_vec()));
+    assert_eq!(shop.say("scan"), ok("a\t2\nb\t2\n"));
+}
+
+/// Every batch gives all twenty keys the same value. So whoever looks must find one value only, while
+/// batches are written, and after they are killed.
+#[test]
+fn a_batch_is_there_whole_or_not_at_all() {
+    let shop = shop();
+    let lines = |value: u64| -> String {
+        let value = format!("{value}-{}", "x".repeat(20_000));
+        (0..20).map(|k| format!("put key{k} {value}\n")).collect()
+    };
+    let value = || -> u64 {
+        let list = shop.say("scan").1;
+        let values: Vec<&str> = list
+            .lines()
+            .map(|l| l.split_once('\t').unwrap().1)
+            .collect();
+        assert_eq!(values.len(), 20);
+        assert!(values.iter().all(|v| *v == values[0]), "a batch in part");
+        values[0].split('-').next().unwrap().parse().unwrap()
+    };
+    assert_eq!(shop.batch(lines(0).as_bytes()), ok("ok 20\n"));
+
+    let (mut there, mut killed, mut made) = (0, 0, 0);
+    for round in 1..=60u64 {
+        let mut child = shop
+            .command(&[b"batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(lines(round).as_bytes())
+            .unwrap();
+        if round % 3 == 0 {
+            value();
+        } else {
+            thread::sleep(Duration::from_micros(round * 100));
+        }
+        child.kill().unwrap();
+        let output = child.wait_with_output().unwrap();
+        let now = value();
+        assert!(now == there || now == round);
+        if !output.stdout.is_empty() {
+            assert_eq!(now, round, "it said ok");
+        }
+        if now == round {
+            made += 1;
+        } else {
+            killed += 1;
+        }
+        there = now;
+    }
+    eprintln!("{made} batches made, {killed} killed before");
+    thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            for round in 100..130 {
+                assert_eq!(shop.batch(lines(round).as_bytes()).0, 0);
+            }
+        });
+        let mut last = 0;
+        while !writer.is_finished() {
+            let now = value();
+            assert!(now >= last || last < 100);
+            last = now;
+        }
+    });
+    assert_eq!(value(), 129);
+}
+
+#[test]
+fn a_batch_on_a_full_disk() {
+    let shop = shop();
+    shop.say("put a 1");
+    let lines: String = (0..30)
+        .map(|i| format!("put key{i} {}\n", "v".repeat(1000)))
+        .collect();
+    let input = shop.dir.with_extension("lines");
+    fs::write(&input, format!("del a\n{lines}")).unwrap();
+    let out = with_little_room(&shop.dir, &format!("batch < {}", input.display()));
+    assert_eq!(answer(out), (3, vec![]));
+    assert_eq!(shop.say("scan"), ok("a\t1\n"));
+    assert_eq!(shop.say("put b 2"), ok("ok 2\n"));
 }

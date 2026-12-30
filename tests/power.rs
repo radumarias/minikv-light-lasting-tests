@@ -33,7 +33,7 @@ fn changes() -> impl Strategy<Value = Changes> {
                 1 => Just(To::Del),
             ],
         ),
-        1..5,
+        0..5,
     )
 }
 
@@ -162,7 +162,8 @@ proptest! {
     }
 
     #[test]
-    fn an_older_file_with_a_newer_part_is_noticed((sim, _) in a_store(), more in changes(), page in 1..3usize) {
+    fn an_older_file_with_a_newer_part_is_noticed((sim, _) in a_store(), mut more in changes(), page in 1..3usize) {
+        more.push((b"a".to_vec(), To::Del));
         // The disk lost one of the last writes, though it said that it was safe.
         let old = sim.read(DATA).unwrap();
         let mut writer = Writer::open(&sim).unwrap();

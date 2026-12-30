@@ -228,12 +228,13 @@ impl<'f, F: Folder> Writer<'f, F> {
         Ok(true)
     }
 
-    /// Carries out the changes, all or none. When this returns, they are safe.
+    /// Carries out the changes, all or none. When this returns, they are safe, and so is everything
+    /// that was written before them, also if there are no changes.
     pub fn write(&mut self, batch: &Batch) -> Result<()> {
-        if batch.is_empty() {
-            return Ok(());
-        }
         self.settle().doing("writing to the store")?;
+        if batch.is_empty() {
+            return self.file.sync().doing("writing to the store");
+        }
         let before = self.checked.state;
         let mut group = GroupWriter::new(before);
         let now = self.folder.now();
