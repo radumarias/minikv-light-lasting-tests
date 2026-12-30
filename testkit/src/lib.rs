@@ -13,7 +13,7 @@ use std::rc::Rc;
 use minikv::error::{Error, Result};
 use minikv::folder::{DataFile, Folder};
 use minikv::format::Time;
-use minikv::store::{self, Batch, Writer};
+use minikv::store::{self, Batch, Part, Writer};
 
 /// Small random numbers from a seed, always the same ones.
 pub struct Dice(u64);
@@ -588,10 +588,32 @@ impl Model {
 fn list(folder: &Sim) -> Result<Pairs> {
     let mut listed = Vec::new();
     if let Some(list) = store::list(folder)? {
-        list.each(&mut |key, value| {
+        list.each(Part::ALL, &mut |key, value| {
             listed.push((key.to_vec(), value.to_vec()));
             Ok(())
         })?;
+        // In parts it is the same list.
+        for limit in [1, 2, 3, listed.len().max(1)] {
+            let (mut parts, mut after) = (Vec::new(), None::<Vec<u8>>);
+            loop {
+                let part = Part {
+                    after: after.as_deref(),
+                    limit,
+                };
+                let before = parts.len();
+                list.each(part, &mut |key, value| {
+                    parts.push((key.to_vec(), value.to_vec()));
+                    Ok(())
+                })?;
+                let new = parts.len() - before;
+                assert_eq!(new, limit.min(listed.len() - before));
+                if new == 0 {
+                    break;
+                }
+                after = parts.last().map(|(key, _)| key.clone());
+            }
+            assert!(parts == listed, "{limit} at a time");
+        }
         // `count` says the same, for some prefixes that are there and for some that aren't.
         for (key, _) in listed.iter().chain([&(vec![], vec![])]).take(20) {
             for len in [0, 1, 2, key.len()] {
@@ -603,6 +625,17 @@ fn list(folder: &Sim) -> Result<Pairs> {
                 ] {
                     let there = listed.iter().filter(|(key, _)| key.starts_with(&prefix));
                     assert_eq!(list.count(&prefix), there.count(), "{prefix:?}");
+                    let mut next = None;
+                    let part = Part {
+                        after: Some(&prefix),
+                        limit: 1,
+                    };
+                    list.each(part, &mut |key, _| {
+                        next = Some(key.to_vec());
+                        Ok(())
+                    })?;
+                    let behind = listed.iter().map(|(key, _)| key).find(|key| **key > prefix);
+                    assert_eq!(next.as_ref(), behind, "after {prefix:?}");
                 }
             }
         }

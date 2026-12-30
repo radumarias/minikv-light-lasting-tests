@@ -951,6 +951,9 @@ fn the_folder_belongs_to_the_node() {
     assert_eq!(group.run(0, &["get", "milk"]), quiet("2\n"));
     assert_eq!(group.run(0, &["scan"]), quiet("bread\t1\nmilk\t2\n"));
     assert_eq!(group.run(0, &["get", "x"]).0, Some(1));
+    assert_eq!(group.run(0, &["scan", "limit", "1"]), quiet("bread\t1\n"));
+    let after = ["scan", "after", "bread", "limit", "5"];
+    assert_eq!(group.run(0, &after), quiet("milk\t2\n"));
     assert_eq!(group.run(0, &["count"]), quiet("2\n"));
     assert_eq!(group.run(0, &["count", "mi"]), quiet("1\n"));
     // The copy is an ordinary store.

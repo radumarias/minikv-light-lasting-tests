@@ -10,16 +10,17 @@ use crate::folder::{Folder, RealFolder};
 use crate::format::{MAX_KEY, MAX_VALUE};
 use crate::node::{self, run::Nodes};
 use crate::repair;
-use crate::store::{self, Batch, Writer};
+use crate::store::{self, Batch, Part, Writer};
 
 const PRINTING: &str = "printing the answer";
 
 const USAGE: &str =
-    "minikv <dir> put K V [ttl SECONDS] | swap K OLD NEW | del K | get K | scan | count [PREFIX] | compact | repair | load | batch
+    "minikv <dir> put K V [ttl SECONDS] | swap K OLD NEW | del K | get K | scan [after KEY] [limit N] | count [PREFIX] | compact | repair | load | batch
 minikv <dir> backup FOLDER
 minikv <dir> node ID ADDR,ADDR,...
 K has 1 to 1024 bytes, V has 0 to 1000000 bytes, SECONDS is a whole number from 1 to 1000000000.
 swap puts NEW in place of OLD, but only if the value of K is OLD now.
+scan lists the keys behind KEY, the first N of them, or all.
 count says how many keys start with PREFIX, or how many there are.
 load reads lines from stdin: put K V, put K V ttl SECONDS, del K or compact.
 batch reads such lines too, but no compact, and makes all of these changes at once.
@@ -145,18 +146,18 @@ fn run(args: &[OsString]) -> Result<u8> {
             print(&mut out, &value)?;
             Ok(0)
         }
-        [b"scan"] => {
-            if let Some(Some(list)) = read(dir, store::list)? {
-                let mut out = BufWriter::with_capacity(1 << 16, out);
-                list.each(&mut |key, value| {
-                    for part in [key, b"\t", value, b"\n"] {
-                        out.write_all(part).doing(PRINTING)?;
-                    }
-                    Ok(())
-                })?;
-                out.flush().doing(PRINTING)?;
-            }
-            Ok(0)
+        [b"scan"] => scan(dir, Part::ALL, out),
+        [b"scan", b"limit", limit] => {
+            let limit = parse_limit(limit)?;
+            scan(dir, Part { after: None, limit }, out)
+        }
+        [b"scan", b"after", key] => {
+            let after = Some(key);
+            scan(dir, Part { after, ..Part::ALL }, out)
+        }
+        [b"scan", b"after", key, b"limit", limit] => {
+            let (after, limit) = (Some(key), parse_limit(limit)?);
+            scan(dir, Part { after, limit }, out)
         }
         [b"count"] => count(dir, b"", &mut out),
         [b"count", prefix] => count(dir, prefix, &mut out),
@@ -198,6 +199,17 @@ fn parse_seconds(digits: &[u8]) -> Result<u64> {
     })
 }
 
+fn parse_limit(digits: &[u8]) -> Result<usize> {
+    let is_right = digits.iter().all(u8::is_ascii_digit) && digits.iter().any(|&b| b != b'0');
+    if !is_right {
+        let what = "behind limit there has to be a whole number from 1 on, in digits";
+        return Err(Error::Usage(what.into()));
+    }
+    // Nobody has more keys than fit into a number, so a bigger one means all of them.
+    let number = std::str::from_utf8(digits).ok();
+    Ok(number.and_then(|n| n.parse().ok()).unwrap_or(usize::MAX))
+}
+
 fn open_or_make(dir: &OsStr) -> Result<RealFolder> {
     RealFolder::open_or_make(dir).doing("opening the folder of the store")
 }
@@ -236,6 +248,20 @@ fn change(
         Ok(writer.writes())
     })?;
     print(out, format!("ok {writes}\n").as_bytes())?;
+    Ok(0)
+}
+
+fn scan(dir: &OsStr, part: Part<'_>, out: impl Write) -> Result<u8> {
+    if let Some(Some(list)) = read(dir, store::list)? {
+        let mut out = BufWriter::with_capacity(1 << 16, out);
+        list.each(part, &mut |key, value| {
+            for part in [key, b"\t", value, b"\n"] {
+                out.write_all(part).doing(PRINTING)?;
+            }
+            Ok(())
+        })?;
+        out.flush().doing(PRINTING)?;
+    }
     Ok(0)
 }
 

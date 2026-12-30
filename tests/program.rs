@@ -143,6 +143,55 @@ fn a_count() {
     assert_eq!(shop.say("count"), ok("4\n"));
 }
 
+/// The user's example, and what a script does with it.
+#[test]
+fn a_list_in_parts() {
+    let shop = shop();
+    shop.load(b"put d 4\nput b 2\nput a 1\nput c 3\n");
+    let all = "a\t1\nb\t2\nc\t3\nd\t4\n";
+    for (say, list) in [
+        ("scan", all),
+        ("scan limit 2", "a\t1\nb\t2\n"),
+        ("scan after b limit 2", "c\t3\nd\t4\n"),
+        ("scan after d limit 2", ""),
+        ("scan after b", "c\t3\nd\t4\n"),
+        ("scan after b limit 1", "c\t3\n"),
+        ("scan after bb limit 1", "c\t3\n"),
+        ("scan after A limit 1", "a\t1\n"),
+        ("scan after  limit 1", "a\t1\n"),
+        ("scan after x", ""),
+        ("scan limit 4", all),
+        ("scan limit 0004", all),
+        ("scan limit 5", all),
+        ("scan limit 18446744073709551615", all),
+        ("scan limit 18446744073709551616", all),
+        ("scan limit 99999999999999999999999999", all),
+    ] {
+        assert_eq!(shop.say(say), ok(list), "{say}");
+    }
+    let long = vec![b'b'; 2000];
+    let list = shop.run(&[b"scan", b"after", &long]);
+    assert_eq!(list, (0, b"c\t3\nd\t4\n".to_vec()));
+
+    // Keys that look like a part of the command, and any bytes.
+    shop.load(b"put after 5\nput limit 6\nput \xff\xfe 7\nput \xff\xff 8\n");
+    assert_eq!(shop.say("scan after after limit 1"), ok("b\t2\n"));
+    assert_eq!(
+        shop.run(&[b"scan", b"after", b"limit", b"limit", b"1"]),
+        (0, b"\xff\xfe\t7\n".to_vec())
+    );
+    assert_eq!(
+        shop.run(&[b"scan", b"after", b"\xff\xfe"]),
+        (0, b"\xff\xff\t8\n".to_vec())
+    );
+
+    // A key that has ended takes no place, but the list goes on behind it.
+    shop.say("put b soon ttl 1");
+    wait_for_change(&0, || shop.say("get b").0);
+    assert_eq!(shop.say("scan limit 3"), ok("a\t1\nafter\t5\nc\t3\n"));
+    assert_eq!(shop.say("scan after b limit 1"), ok("c\t3\n"));
+}
+
 #[test]
 fn a_swap() {
     let shop = shop();
@@ -251,6 +300,7 @@ fn reading_makes_no_folder() {
     let shop = shop();
     assert_eq!(shop.say("get milk"), (1, "".into()));
     assert_eq!(shop.say("scan"), ok(""));
+    assert_eq!(shop.say("scan after a limit 1"), ok(""));
     assert_eq!(shop.say("count"), ok("0\n"));
     assert!(!shop.dir.exists());
     fs::create_dir(&shop.dir).unwrap();
@@ -326,6 +376,23 @@ fn wrong_commands_do_nothing() {
         &[b"get", &long_key],
         &[b"get", b"a", b"b"],
         &[b"scan", b"a"],
+        &[b"scan", b"limit"],
+        &[b"scan", b"limit", b""],
+        &[b"scan", b"limit", b"0"],
+        &[b"scan", b"limit", b"00"],
+        &[b"scan", b"limit", b"-1"],
+        &[b"scan", b"limit", b"+1"],
+        &[b"scan", b"limit", b"1.0"],
+        &[b"scan", b"limit", b" 1"],
+        &[b"scan", b"limit", b"all"],
+        &[b"scan", b"limit", "\u{665}".as_bytes()],
+        &[b"scan", b"after"],
+        &[b"scan", b"after", b"a", b"limit"],
+        &[b"scan", b"after", b"a", b"limit", b"0"],
+        &[b"scan", b"after", b"a", b"b"],
+        &[b"scan", b"after", b"a", b"b", b"1"],
+        &[b"scan", b"limit", b"1", b"after", b"a"],
+        &[b"scan", b"after", b"a", b"limit", b"1", b"2"],
         &[b"count", b"a", b"b"],
         &[b"swap"],
         &[b"swap", b"a"],
@@ -607,6 +674,8 @@ fn damage_ends_with_3_and_changes_nothing() {
         "get a",
         "get x",
         "scan",
+        "scan limit 1",
+        "scan after x",
         "count",
         "count x",
         "put a 1",

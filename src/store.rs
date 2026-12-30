@@ -140,6 +140,22 @@ pub struct Listing<F> {
     value_at: fn(&F, &[u8], Place) -> Result<Vec<u8>>,
 }
 
+/// Which keys of a [`Listing`] are wanted.
+#[derive(Clone, Copy)]
+pub struct Part<'a> {
+    /// Only those behind this one. It needn't be there.
+    pub after: Option<&'a [u8]>,
+    /// The first ones of them, so many at most.
+    pub limit: usize,
+}
+
+impl Part<'_> {
+    pub const ALL: Part<'static> = Part {
+        after: None,
+        limit: usize::MAX,
+    };
+}
+
 /// `None` if there is no store.
 pub fn list<F: Folder>(folder: &F) -> Result<Option<Listing<F::File>>> {
     if let Some(list) = list_of_node(folder)? {
@@ -161,9 +177,11 @@ pub fn list<F: Folder>(folder: &F) -> Result<Option<Listing<F::File>>> {
 }
 
 impl<F: DataFile> Listing<F> {
-    /// Hands over every key and its value, sorted by the bytes of the keys. Needs no lock.
-    pub fn each(&self, take: Take<'_>) -> Result<()> {
-        for (key, place) in &self.places {
+    /// Hands over every key of this part and its value, sorted by the bytes of the keys. Needs no lock.
+    pub fn each(&self, part: Part<'_>, take: Take<'_>) -> Result<()> {
+        let from = part.after.map_or(Bound::Unbounded, Bound::Excluded);
+        let places = self.places.range::<[u8], _>((from, Bound::Unbounded));
+        for (key, place) in places.take(part.limit) {
             take(key, &(self.value_at)(&self.file, key, *place)?)?;
         }
         Ok(())
