@@ -1,0 +1,686 @@
+//! The real network, clock and threads around a [`Member`].
+//!
+//! The first thread of the program has the [`Member`] and the disk to itself. The others only bring it
+//! what comes in and carry away what goes out, and it never waits for any of them:
+//!
+//! * one for each other node, which connects to it and sends what waits for it,
+//! * two for each connection that somebody opened to us, one that reads and one that writes.
+//!
+//! What a node says to another one goes over the connection that it opened itself. The other one sends a
+//! dot back now and then, so a way that is cut somewhere is noticed soon.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ffi::OsStr;
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::crc;
+use crate::error::{Doing, Error, Result};
+use crate::folder::{Folder, RealFolder};
+use crate::node::client::{add_answer, Lines, Unread, Work, RETRY};
+use crate::node::journal;
+use crate::node::member::{Clock, Member, Out, LONGEST};
+use crate::node::message::{frame, Body, Message, Op, Reply, FRAME, MAX_MESSAGE};
+
+const MAX_NODES: usize = 7;
+/// So many clients at least can be connected. When there are more, the one that has been silent for the
+/// longest time has to go: often it is one whose computer was switched off.
+const MAX_CLIENTS: usize = 256;
+/// The member does so much at most before it writes to the disk.
+const ROUND_BYTES: usize = 2 << 20;
+const ROUND_EVENTS: usize = 4096;
+
+const CONNECT: Duration = Duration::from_secs(1);
+/// A connection between nodes on which nothing moves for so long is dead.
+const DEAD: Duration = Duration::from_secs(3);
+/// So often a node says something, if there is nothing else to say.
+const IDLE: Duration = Duration::from_millis(500);
+const DOTS: Duration = Duration::from_millis(300);
+/// When another node can't be reached for so long, it is worth a message.
+const WORTH_SAYING: Duration = Duration::from_secs(3);
+/// The same message comes again after this time at the earliest.
+const SAID: Duration = Duration::from_secs(60);
+/// What waits for another node. More than this is lost, and the member sends it again.
+const MAX_WAITING: usize = 64 << 20;
+
+/// How a connection of another node starts. No line of a client starts like this.
+const NODE: &[u8] = b"\0minikv node 1\n";
+
+/// The list of nodes, and which one this is.
+pub struct Nodes {
+    me: usize,
+    list: String,
+    addresses: Vec<String>,
+}
+
+impl Nodes {
+    pub fn parse(id: &[u8], list: &[u8]) -> std::result::Result<Nodes, String> {
+        let list = std::str::from_utf8(list).map_err(|_| "the list of nodes isn't text")?;
+        let addresses: Vec<String> = list.split(',').map(String::from).collect();
+        if addresses.len() > MAX_NODES {
+            return Err(format!("a group has at most {MAX_NODES} nodes"));
+        }
+        for (i, address) in addresses.iter().enumerate() {
+            let parts = address.rsplit_once(':').filter(|(host, port)| {
+                let digits = port.bytes().all(|b| b.is_ascii_digit());
+                let host = !host.is_empty() && !host.contains(|c: char| c.is_whitespace());
+                host && digits && port.parse().is_ok_and(|port: u16| port > 0)
+            });
+            if parts.is_none() {
+                return Err(format!("this is no address like host:port: {address:?}"));
+            }
+            if addresses[..i].contains(address) {
+                return Err(format!("{address} is in the list twice"));
+            }
+        }
+        let me = std::str::from_utf8(id).ok();
+        let me = me.filter(|id| id.bytes().all(|b| b.is_ascii_digit()));
+        let me = me.and_then(|id| id.parse().ok());
+        let me = me.filter(|me| *me < addresses.len()).ok_or_else(|| {
+            let last = addresses.len() - 1;
+            format!("ID is the place of this node in the list, here from 0 to {last}")
+        })?;
+        Ok(Nodes {
+            me,
+            list: list.into(),
+            addresses,
+        })
+    }
+
+    fn name(&self, node: usize) -> String {
+        format!("node {node} ({})", self.addresses[node])
+    }
+}
+
+enum Event {
+    Message(Message),
+    Ask {
+        ops: Vec<Op>,
+        since: Clock,
+        reply: Sender<Reply>,
+    },
+    Link(usize, bool),
+}
+
+impl Event {
+    fn bytes(&self) -> usize {
+        let ops = match self {
+            Event::Ask { ops, .. } => ops,
+            Event::Message(Message {
+                body: Body::Forward { ops, .. },
+                ..
+            }) => ops,
+            _ => return 0,
+        };
+        ops.iter().map(Op::bytes).sum()
+    }
+}
+
+/// What all threads share.
+struct Net {
+    nodes: Nodes,
+    start: Instant,
+    /// When something came from each node the last time.
+    heard: Vec<AtomicU64>,
+    clients: Mutex<BTreeMap<u64, Arc<Client>>>,
+    said: Mutex<HashMap<String, Instant>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Net {
+    /// 0 is left free.
+    fn now(&self) -> Clock {
+        1 + self.start.elapsed().as_millis() as Clock
+    }
+
+    /// Tells the person, but not the same thing again and again.
+    fn say(&self, what: &str) {
+        let mut said = lock(&self.said);
+        said.retain(|_, at| at.elapsed() < SAID);
+        if !said.contains_key(what) {
+            said.insert(what.into(), Instant::now());
+            let _ = writeln!(io::stderr(), "minikv: {what}");
+        }
+    }
+}
+
+fn start_thread(work: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    let thread = thread::Builder::new().stack_size(256 << 10);
+    thread.spawn(work).map(|_| ())
+}
+
+fn random() -> io::Result<u64> {
+    let mut bytes = [0; 8];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+fn open_member(
+    dir: &OsStr,
+    nodes: &Nodes,
+    now: Clock,
+) -> Result<(Member<RealFolder>, std::fs::File)> {
+    const OPENING: &str = "opening the folder of the node";
+    let hold = |folder: &RealFolder| match folder.hold(journal::FILE) {
+        Err(e) if e.kind() == ErrorKind::ResourceBusy => Err(Error::Refused(
+            "another program works with the folder of this node: does it run already?".into(),
+        )),
+        held => held.doing(OPENING),
+    };
+    let folder = RealFolder::open_or_make(dir).doing(OPENING)?;
+    // This lock is only for the start. Other commands shall not wait for as long as the node runs.
+    folder.lock(true).doing(OPENING)?;
+    let held = hold(&folder)?;
+    let own = RealFolder::open_or_make(dir).doing(OPENING)?;
+    let seed = random().doing("asking the system for a random number")?;
+    let member = Member::open(own, nodes.me, &nodes.list, seed, now)?;
+    let held = match held {
+        Some(held) => held,
+        None => hold(&folder)?.ok_or_else(|| {
+            Error::Refused("the file of the node is gone right after it was made".into())
+        })?,
+    };
+    folder.unlock().doing(OPENING)?;
+    Ok((member, held))
+}
+
+/// All addresses that the name stands for, because we don't know which one a client takes.
+fn listen(address: &str) -> io::Result<Vec<TcpListener>> {
+    let mut listeners = Vec::new();
+    let mut failed = io::Error::from(ErrorKind::AddrNotAvailable);
+    for address in address.to_socket_addrs()? {
+        match TcpListener::bind(address) {
+            Ok(listener) => listeners.push(listener),
+            // The same address can be there twice.
+            Err(e) if listeners.is_empty() || e.kind() != ErrorKind::AddrInUse => failed = e,
+            Err(_) => {}
+        }
+    }
+    match listeners.is_empty() {
+        true => Err(failed),
+        false => Ok(listeners),
+    }
+}
+
+/// Runs a node until somebody stops the program, or until there is trouble.
+pub fn run(dir: &OsStr, nodes: Nodes) -> Result<u8> {
+    let net = Arc::new(Net {
+        start: Instant::now(),
+        heard: nodes.addresses.iter().map(|_| AtomicU64::new(0)).collect(),
+        clients: Mutex::default(),
+        said: Mutex::default(),
+        nodes,
+    });
+    let (mut member, _held) = open_member(dir, &net.nodes, net.now())?;
+
+    let (events, incoming) = mpsc::channel();
+    let own = &net.nodes.addresses[net.nodes.me];
+    let listeners = listen(own).doing(&format!("listening on {own}"))?;
+    const STARTING: &str = "starting a thread";
+    for listener in listeners {
+        let (net, events) = (net.clone(), events.clone());
+        start_thread(move || accept(&net, &listener, &events)).doing(STARTING)?;
+    }
+    let mut boxes = Vec::new();
+    for node in 0..net.nodes.addresses.len() {
+        let outbox = Arc::new(Outbox::default());
+        boxes.push(outbox.clone());
+        if node != net.nodes.me {
+            let (net, events) = (net.clone(), events.clone());
+            start_thread(move || connect(&net, node, &outbox, &events)).doing(STARTING)?;
+        }
+    }
+    work(&net, &mut member, &incoming, &boxes)
+}
+
+/// Lets the member do its work, for ever.
+fn work(
+    net: &Net,
+    member: &mut Member<RealFolder>,
+    incoming: &Receiver<Event>,
+    boxes: &[Arc<Outbox>],
+) -> Result<u8> {
+    let mut asks: HashMap<u64, Sender<Reply>> = HashMap::new();
+    let mut next = 0;
+    loop {
+        let mut event = match incoming.recv_timeout(Duration::from_millis(20)) {
+            Ok(event) => Some(event),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => unreachable!("we keep a sender ourselves"),
+        };
+        let (mut events, mut bytes) = (0, 0);
+        while let Some(this) = event.take() {
+            events += 1;
+            bytes += this.bytes();
+            match this {
+                Event::Message(message) => member.message(net.now(), message)?,
+                Event::Link(node, works) => member.link(node, works),
+                Event::Ask { ops, since, reply } => {
+                    next += 1;
+                    asks.insert(next, reply);
+                    member.ask(next, ops, since);
+                }
+            }
+            if events < ROUND_EVENTS && bytes < ROUND_BYTES {
+                event = incoming.try_recv().ok();
+            }
+        }
+        for (node, heard) in net.heard.iter().enumerate() {
+            member.heard(heard.load(Relaxed), node);
+        }
+        member.tick(net.now())?;
+        member.round(net.now())?;
+        for out in member.take_out() {
+            match out {
+                Out::Send(node, message) => boxes[node].put(message),
+                Out::Say(what) => net.say(&what),
+                Out::Answer(number, reply) => {
+                    // The client may be gone.
+                    let _ = asks.remove(&number).map(|to| to.send(reply));
+                }
+            }
+        }
+    }
+}
+
+/// What waits for another node.
+#[derive(Default)]
+struct Outbox {
+    waiting: Mutex<Waiting>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Waiting {
+    /// Somebody takes it away.
+    open: bool,
+    /// What is on the way can't arrive any more.
+    broken: bool,
+    messages: VecDeque<Vec<u8>>,
+    last_is_beat: bool,
+    bytes: usize,
+}
+
+impl Outbox {
+    fn put(&self, message: Message) {
+        if !lock(&self.waiting).open {
+            return;
+        }
+        let is_beat = matches!(message.body, Body::Beat { .. });
+        let message = message.to_bytes();
+        let mut waiting = lock(&self.waiting);
+        if !waiting.open || waiting.bytes >= MAX_WAITING {
+            return;
+        }
+        // The newer beat says all that the older one did.
+        if is_beat && waiting.last_is_beat {
+            if let Some(older) = waiting.messages.pop_back() {
+                waiting.bytes -= older.len();
+            }
+        }
+        waiting.last_is_beat = is_beat;
+        waiting.bytes += message.len();
+        waiting.messages.push_back(message);
+        self.changed.notify_all();
+    }
+
+    /// Whatever waited is thrown away.
+    fn set_open(&self, open: bool) {
+        *lock(&self.waiting) = Waiting {
+            open,
+            ..Waiting::default()
+        };
+    }
+
+    fn set_broken(&self) {
+        lock(&self.waiting).broken = true;
+        self.changed.notify_all();
+    }
+
+    /// `None` when the way is broken. After a while without a message, an empty one.
+    fn take(&self) -> Option<Vec<u8>> {
+        let nothing = |w: &mut Waiting| w.messages.is_empty() && !w.broken;
+        let waiting = self
+            .changed
+            .wait_timeout_while(lock(&self.waiting), IDLE, nothing);
+        let mut waiting = waiting.unwrap_or_else(|e| e.into_inner()).0;
+        if waiting.broken {
+            return None;
+        }
+        let message = waiting.messages.pop_front();
+        waiting.last_is_beat &= !waiting.messages.is_empty();
+        waiting.bytes -= message.as_ref().map_or(0, Vec::len);
+        Some(message.unwrap_or_else(|| framed(&[])))
+    }
+}
+
+/// Bytes with their length and checksum in front, like a message.
+fn framed(bytes: &[u8]) -> Vec<u8> {
+    let mut framed = (bytes.len() as u32).to_le_bytes().to_vec();
+    framed.extend_from_slice(&crc::update(crc::START, bytes).to_le_bytes());
+    framed.extend_from_slice(bytes);
+    framed
+}
+
+/// Reads such bytes. `came` is called whenever a part of them is there.
+fn read_framed(from: &mut impl BufRead, came: &mut dyn FnMut(usize)) -> io::Result<(Vec<u8>, u64)> {
+    let mut start = [0; FRAME];
+    from.read_exact(&mut start)?;
+    let (len, check) = frame(start);
+    if len > MAX_MESSAGE {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    came(len);
+    // The memory comes with the bytes, whatever the length says.
+    let mut bytes = Vec::new();
+    while bytes.len() < len {
+        let part = from.fill_buf()?;
+        if part.is_empty() {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        let more = part.len().min(len - bytes.len());
+        bytes.extend_from_slice(&part[..more]);
+        from.consume(more);
+        came(len);
+    }
+    Ok((bytes, check))
+}
+
+/// Keeps a connection to another node, and sends what waits for it.
+fn connect(net: &Net, node: usize, outbox: &Outbox, events: &Sender<Event>) {
+    let name = net.nodes.name(node);
+    let mut away_since = Instant::now();
+    let mut said = false;
+    loop {
+        match open_way(net, node) {
+            Ok(stream) => {
+                if std::mem::take(&mut said) {
+                    net.say(&format!("{name} is there"));
+                }
+                outbox.set_open(true);
+                let _ = events.send(Event::Link(node, true));
+                send_messages(&stream, outbox);
+                outbox.set_open(false);
+                let _ = events.send(Event::Link(node, false));
+                away_since = Instant::now();
+            }
+            Err(e) => {
+                if away_since.elapsed() >= WORTH_SAYING && !said {
+                    said = true;
+                    net.say(&format!("{name} can't be reached: {e}"));
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+const WELCOME: u8 = b'+';
+const OTHER_LIST: u8 = b'l';
+const OTHER_PLACE: u8 = b'p';
+
+/// Connects, and makes sure that it is the right one.
+fn open_way(net: &Net, node: usize) -> io::Result<TcpStream> {
+    let mut failed = io::Error::from(ErrorKind::AddrNotAvailable);
+    let addresses = net.nodes.addresses[node].to_socket_addrs()?;
+    let mut streams = addresses.filter_map(|address| {
+        let stream = TcpStream::connect_timeout(&address, CONNECT);
+        stream.map_err(|e| failed = e).ok()
+    });
+    let Some(stream) = streams.next() else {
+        return Err(failed);
+    };
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(DEAD))?;
+    stream.set_write_timeout(Some(DEAD))?;
+    let mut first = NODE.to_vec();
+    let mut intro = vec![net.nodes.me as u8, node as u8];
+    intro.extend_from_slice(net.nodes.list.as_bytes());
+    first.extend(framed(&intro));
+    (&stream).write_all(&first)?;
+    let mut answer = [0];
+    (&stream).read_exact(&mut answer)?;
+    let wrong = match answer[0] {
+        WELCOME => return Ok(stream),
+        OTHER_LIST => "it was started with another list of nodes",
+        OTHER_PLACE => "it was started as another node of the list",
+        _ => "it is no node",
+    };
+    Err(io::Error::other(wrong))
+}
+
+/// Until the connection breaks.
+fn send_messages(stream: &TcpStream, outbox: &Outbox) {
+    thread::scope(|scope| {
+        let reader = thread::Builder::new().stack_size(128 << 10);
+        let started = reader.spawn_scoped(scope, || {
+            let mut dots = [0; 64];
+            // Fails also when no dot came for a while.
+            while matches!((&*stream).read(&mut dots), Ok(1..)) {}
+            outbox.set_broken();
+            let _ = stream.shutdown(Shutdown::Both);
+        });
+        if started.is_ok() {
+            while let Some(message) = outbox.take() {
+                if (&*stream).write_all(&message).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = stream.shutdown(Shutdown::Both);
+    });
+}
+
+/// Somebody who opened a connection to us.
+struct Client {
+    stream: TcpStream,
+    unread: Unread,
+    /// Since when we wait for its next line, or 0 if we don't.
+    silent_since: AtomicU64,
+    is_node: AtomicBool,
+}
+
+fn accept(net: &Arc<Net>, listener: &TcpListener, events: &Sender<Event>) {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let Ok((stream, _)) = listener.accept() else {
+            // Perhaps there are too many open files at the moment.
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        };
+        let client = Arc::new(Client {
+            stream,
+            unread: Unread::default(),
+            silent_since: AtomicU64::new(net.now()),
+            is_node: AtomicBool::new(false),
+        });
+        let number = NEXT.fetch_add(1, Relaxed);
+        if !make_room(net) {
+            continue;
+        }
+        lock(&net.clients).insert(number, client.clone());
+        let (shared, events) = (net.clone(), events.clone());
+        let started = start_thread(move || {
+            let _ = serve(&shared, &client, &events);
+            let _ = client.stream.shutdown(Shutdown::Both);
+            lock(&shared.clients).remove(&number);
+        });
+        if started.is_err() {
+            lock(&net.clients).remove(&number);
+        }
+    }
+}
+
+/// For one more client.
+fn make_room(net: &Net) -> bool {
+    let clients = lock(&net.clients);
+    let clients = clients.values().filter(|c| !c.is_node.load(Relaxed));
+    let clients: Vec<&Arc<Client>> = clients.collect();
+    if clients.len() < MAX_CLIENTS {
+        return true;
+    }
+    let since = |client: &&&Arc<Client>| client.silent_since.load(Relaxed);
+    let silent = clients
+        .iter()
+        .filter(|client| since(client) > 0 && client.unread.is_empty());
+    match silent.min_by_key(since) {
+        Some(client) => client.stream.shutdown(Shutdown::Both).is_ok(),
+        None => false,
+    }
+}
+
+fn serve(net: &Net, client: &Arc<Client>, events: &Sender<Event>) -> io::Result<()> {
+    client.stream.set_nodelay(true)?;
+    let mut stream = &client.stream;
+    // A client or another node?
+    let mut first = Vec::new();
+    while first.len() < NODE.len() && NODE.starts_with(&first) {
+        let mut buf = [0; NODE.len()];
+        let got = stream.read(&mut buf[first.len()..])?;
+        if got == 0 {
+            return Ok(());
+        }
+        let from = first.len();
+        first.extend_from_slice(&buf[from..from + got]);
+    }
+    if first == NODE {
+        client.is_node.store(true, Relaxed);
+        return serve_node(net, stream, events);
+    }
+
+    let writer = client.clone();
+    start_thread(move || {
+        let mut stream = &writer.stream;
+        writer
+            .unread
+            .send(|answers| stream.write_all(answers).is_ok());
+        // All was sent, or the client is gone. For the thread that reads, this is the end too.
+        let _ = stream.shutdown(Shutdown::Both);
+    })?;
+    let done = serve_client(net, client, first, events);
+    // It may have closed only its own direction, and still wait for the answers.
+    client.unread.end();
+    client.unread.wait_until_sent();
+    done
+}
+
+fn serve_client(
+    net: &Net,
+    client: &Client,
+    first: Vec<u8>,
+    events: &Sender<Event>,
+) -> io::Result<()> {
+    let mut stream = &client.stream;
+    let mut lines = Lines::default();
+    lines.add(&first);
+    let mut buf = vec![0; 64 << 10];
+    loop {
+        while let Some(work) = lines.work() {
+            let mut answers = Vec::new();
+            match work {
+                Work::Wrong(why) => {
+                    answers.extend_from_slice(format!("error: {why}\n").as_bytes());
+                }
+                Work::Ops(mut ops) => {
+                    while !ops.is_empty() {
+                        let done = match ask(net, ops.clone(), events) {
+                            Reply::Answers(done) => {
+                                done.iter().for_each(|one| add_answer(&mut answers, one));
+                                done.len().clamp(1, ops.len())
+                            }
+                            Reply::Unknown | Reply::Refused => {
+                                ops.iter().for_each(|_| answers.extend_from_slice(RETRY));
+                                ops.len()
+                            }
+                        };
+                        ops.drain(..done);
+                        if !ops.is_empty() && !client.unread.add(std::mem::take(&mut answers)) {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            if !client.unread.add(answers) {
+                return Ok(());
+            }
+        }
+        client.silent_since.store(net.now(), Relaxed);
+        let got = match stream.read(&mut buf) {
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            got => got?,
+        };
+        client.silent_since.store(0, Relaxed);
+        if got == 0 {
+            return Ok(());
+        }
+        lines.add(&buf[..got]);
+    }
+}
+
+/// Waits until the member has an answer. If its disk hangs, it may have none for a long time, but it
+/// knows how old a question is and leaves this one alone then.
+fn ask(net: &Net, ops: Vec<Op>, events: &Sender<Event>) -> Reply {
+    let (reply, answer) = mpsc::channel();
+    let since = net.now();
+    let asked = events.send(Event::Ask { ops, since, reply });
+    match asked {
+        Ok(()) => answer
+            .recv_timeout(Duration::from_millis(LONGEST + 500))
+            .unwrap_or(Reply::Unknown),
+        Err(_) => Reply::Refused,
+    }
+}
+
+/// Brings in what another node says, and sends dots back.
+fn serve_node(net: &Net, mut stream: &TcpStream, events: &Sender<Event>) -> io::Result<()> {
+    stream.set_read_timeout(Some(DEAD))?;
+    stream.set_write_timeout(Some(DEAD))?;
+    let mut reader = BufReader::with_capacity(64 << 10, stream);
+    let (intro, check) = read_framed(&mut reader, &mut |_| {})?;
+    let right = crc::update(crc::START, &intro) == check;
+    let (&[from, to], list) = intro.split_first_chunk().ok_or(ErrorKind::InvalidData)?;
+    let from = from as usize;
+    if !right {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let answer = if list != net.nodes.list.as_bytes() {
+        OTHER_LIST
+    } else if to as usize != net.nodes.me || from == net.nodes.me || from >= net.heard.len() {
+        OTHER_PLACE
+    } else {
+        WELCOME
+    };
+    stream.write_all(&[answer])?;
+    if answer != WELCOME {
+        return Ok(());
+    }
+    let mut dot = Instant::now();
+    loop {
+        let (bytes, check) = read_framed(&mut reader, &mut |len| {
+            if len > 0 {
+                net.heard[from].store(net.now(), Relaxed);
+            }
+            if dot.elapsed() >= DOTS {
+                dot = Instant::now();
+                // If this doesn't work, reading will soon fail too.
+                let _ = stream.write_all(b".");
+            }
+        })?;
+        if bytes.is_empty() {
+            continue;
+        }
+        let message = Message::from_bytes(&bytes, check).filter(|message| message.from == from);
+        let message = message.ok_or(ErrorKind::InvalidData)?;
+        if events.send(Event::Message(message)).is_err() {
+            return Ok(());
+        }
+    }
+}

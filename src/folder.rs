@@ -1,11 +1,12 @@
 //! What the store needs from the disk and the clock, and the real thing.
 
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{fchown, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread::sleep;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::format::Time;
 
@@ -31,6 +32,9 @@ pub trait Folder {
     fn sync(&self) -> io::Result<()>;
     /// The folder itself, and those above it, are safe after this.
     fn sync_parents(&self) -> io::Result<()>;
+    /// Makes sure that no node starts to work with this file before `unshare`. No if one does already.
+    fn share(&self, file: &Self::File) -> io::Result<bool>;
+    fn unshare(&self, file: &Self::File) -> io::Result<()>;
     /// What the computer's clock says. Somebody may set it, back too.
     fn now(&self) -> Time;
     /// A data file up to this size is never too big. (The tests set it lower.)
@@ -72,6 +76,31 @@ impl RealFolder {
     pub fn open_or_make(path: &OsStr) -> io::Result<RealFolder> {
         fs::create_dir_all(path)?;
         RealFolder::open(path)?.ok_or_else(|| ErrorKind::NotFound.into())
+    }
+
+    /// The file with this name, if it is there, locked for one node as long as it stays open. Waits a
+    /// little for somebody who has it now, like a node that is just being stopped.
+    pub fn hold(&self, name: &str) -> io::Result<Option<File>> {
+        let Some(file) = Folder::open(self, name, false)? else {
+            return Ok(None);
+        };
+        let start = Instant::now();
+        while !free(file.try_lock())? {
+            if start.elapsed() > Duration::from_secs(5) {
+                return Err(ErrorKind::ResourceBusy.into());
+            }
+            sleep(Duration::from_millis(20));
+        }
+        Ok(Some(file))
+    }
+}
+
+/// Did it get the lock?
+fn free(tried: Result<(), TryLockError>) -> io::Result<bool> {
+    match tried {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(e)) => Err(e),
     }
 }
 
@@ -167,6 +196,14 @@ impl Folder for RealFolder {
             sync_if_possible(above)?;
         }
         Ok(())
+    }
+
+    fn share(&self, file: &File) -> io::Result<bool> {
+        free(file.try_lock_shared())
+    }
+
+    fn unshare(&self, file: &File) -> io::Result<()> {
+        file.unlock()
     }
 
     fn now(&self) -> Time {

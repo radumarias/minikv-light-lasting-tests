@@ -34,7 +34,10 @@ use crate::folder::DataFile;
 pub const MAX_KEY: usize = 1024;
 pub const MAX_VALUE: usize = 1_000_000;
 
-pub const NAME: &[u8; 16] = b"minikv store 1\n\0";
+/// Stands at the start of a file, and says what the changes in it mean.
+pub type Name = [u8; 16];
+/// An ordinary store.
+pub const NAME: &Name = b"minikv store 1\n\0";
 /// Milliseconds since 1970.
 pub type Time = u64;
 
@@ -107,9 +110,9 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
 }
 
 /// Everything in front of the log, for a file with one group.
-pub fn head(first: State) -> Vec<u8> {
+pub fn head(name: &Name, first: State) -> Vec<u8> {
     let mut head = vec![0; LOG_START as usize];
-    head[..NAME.len()].copy_from_slice(NAME);
+    head[..name.len()].copy_from_slice(name);
     for state in [State::EMPTY, first] {
         head[state.slot_at() as usize..][..STATE_LEN].copy_from_slice(&state.to_bytes());
     }
@@ -119,6 +122,8 @@ pub fn head(first: State) -> Vec<u8> {
 /// Turns changes into the bytes of a group.
 pub struct GroupWriter {
     pub bytes: Vec<u8>,
+    /// Where `bytes` go in the file.
+    at: u64,
     check: u64,
 }
 
@@ -126,14 +131,23 @@ impl GroupWriter {
     pub fn new(before: State) -> GroupWriter {
         GroupWriter {
             bytes: Vec::new(),
+            at: before.end,
             check: before.check,
         }
     }
 
-    /// No value takes the key away. With `until`, the key ends by itself at that time.
-    pub fn change(&mut self, key: &[u8], value: Option<&[u8]>, until: Option<Time>) {
+    /// The bytes so far, and where they go. The next ones go behind them.
+    pub fn take(&mut self) -> (Vec<u8>, u64) {
+        let at = self.at;
+        self.at += self.bytes.len() as u64;
+        (std::mem::take(&mut self.bytes), at)
+    }
+
+    /// No value takes the key away. With `until`, the key ends by itself at that time. Says where the
+    /// change will be.
+    pub fn change(&mut self, key: &[u8], value: Option<&[u8]>, until: Option<Time>) -> Place {
         assert!((1..=MAX_KEY).contains(&key.len()));
-        let from = self.bytes.len();
+        let (from, check_before) = (self.bytes.len(), self.check);
         self.bytes.push(match (value, until) {
             (None, _) => DEL,
             (Some(_), None) => PUT,
@@ -152,6 +166,12 @@ impl GroupWriter {
         self.bytes.extend_from_slice(key);
         self.bytes.extend_from_slice(value.unwrap_or_default());
         self.close(from);
+        Place {
+            until: until.filter(|_| value.is_some()),
+            len: (self.bytes.len() - from) as u32,
+            at: self.at + from as u64,
+            check_before,
+        }
     }
 
     pub fn end(&mut self, groups: u64, writes: u64) {
@@ -167,8 +187,14 @@ impl GroupWriter {
         self.bytes.extend_from_slice(&self.check.to_le_bytes());
     }
 
-    pub fn check(&self) -> u64 {
-        self.check
+    /// The state behind all of this. Call it after `end` with the same numbers.
+    pub fn state(&self, groups: u64, writes: u64) -> State {
+        State {
+            groups,
+            writes,
+            end: self.at + self.bytes.len() as u64,
+            check: self.check,
+        }
     }
 }
 
@@ -192,6 +218,11 @@ pub struct Place {
 }
 
 impl Place {
+    /// Where it starts in the file, and the checksum of everything in front of it.
+    pub fn start(&self) -> (u64, u64) {
+        (self.at, self.check_before)
+    }
+
     pub fn has_ended(&self, now: Time) -> bool {
         self.until.is_some_and(|until| now >= until)
     }
@@ -268,12 +299,12 @@ pub fn value_at<F: DataFile>(file: &F, key: &[u8], place: Place) -> Result<Vec<u
     Err(damaged_at(place.at))
 }
 
-fn damaged_at(at: u64) -> Error {
+pub fn damaged_at(at: u64) -> Error {
     Error::Damaged(format!("wrong bytes at or behind byte {at} of the file"))
 }
 
 /// Reads the log in big steps.
-struct LogReader<'f, F> {
+pub struct LogReader<'f, F> {
     file: &'f F,
     /// Nothing behind this counts.
     end: u64,
@@ -285,7 +316,7 @@ struct LogReader<'f, F> {
 }
 
 impl<'f, F: DataFile> LogReader<'f, F> {
-    fn new(file: &'f F, at: u64, end: u64) -> Self {
+    pub fn new(file: &'f F, at: u64, end: u64) -> Self {
         LogReader {
             file,
             end,
@@ -317,7 +348,11 @@ impl<'f, F: DataFile> LogReader<'f, F> {
     }
 
     /// Reads one group and hands its changes to `visit`. `None` if no whole, right group is there.
-    fn group(&mut self, before: State, visit: &mut dyn FnMut(Change<'_>)) -> Result<Option<State>> {
+    pub fn group(
+        &mut self,
+        before: State,
+        visit: &mut dyn FnMut(Change<'_>),
+    ) -> Result<Option<State>> {
         let mut check = before.check;
         let mut changes = 0;
         loop {
@@ -370,14 +405,18 @@ pub struct Checked {
 }
 
 /// Reads and checks the whole file, and hands every change to `visit`, oldest first.
-pub fn check<F: DataFile>(file: &F, visit: &mut dyn FnMut(Change<'_>)) -> Result<Checked> {
+pub fn check<F: DataFile>(
+    file: &F,
+    name: &Name,
+    visit: &mut dyn FnMut(Change<'_>),
+) -> Result<Checked> {
     let mut head = vec![0; LOG_START as usize];
     let got = file.read_at(&mut head, 0).doing("reading the store")?;
-    if head[..NAME.len()] != NAME[..] {
+    if head[..name.len()] != name[..] {
         return Err(Error::Damaged("the file doesn't start like a store".into()));
     }
     let slot = |i: u64| &head[slot_at(i) as usize..][..STATE_LEN];
-    let used = [0..NAME.len(), slot_range(0), slot_range(1)];
+    let used = [0..name.len(), slot_range(0), slot_range(1)];
     let blank = |i: usize| head[i] == 0 || used.iter().any(|r| r.contains(&i));
     if got < head.len() || !(0..head.len()).all(blank) {
         return Err(Error::Damaged(

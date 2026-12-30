@@ -1,0 +1,631 @@
+//! A whole group of nodes in memory, with a network and a time of its own, every kind of trouble, and
+//! clients that write down what they were told. At the end, [`History::check`] compares that with the
+//! list on which the nodes agreed.
+
+use std::collections::BTreeMap;
+
+use minikv::error::Error;
+use minikv::node::journal::{What, NAME};
+use minikv::node::member::{Member, Out};
+use minikv::node::message::{frame, Answer, Body, Message, Op, Reply, FRAME};
+
+use crate::{Dice, Sim, Trouble};
+
+pub const LIST: [&str; 7] = ["a:1", "b:1", "c:1", "d:1", "e:1", "f:1", "g:1"];
+
+struct Node {
+    disk: Sim,
+    member: Option<Member<Sim>>,
+    /// Counts the starts, so that nobody hears what was meant for the one before.
+    starts: usize,
+    /// Its clock is something else than ours, and runs a bit faster or slower.
+    clock_from: u64,
+    clock_speed: u64,
+    said: Vec<String>,
+}
+
+struct Letter {
+    at: u64,
+    from: usize,
+    to: usize,
+    to_start: usize,
+    bytes: Vec<u8>,
+}
+
+/// What a client asked, and what it heard. The moments are counted, so that no two are the same.
+#[derive(Clone, Debug)]
+pub struct Asked {
+    pub ops: Vec<Op>,
+    pub asked: u64,
+    /// `None` if the node died first.
+    pub heard: Option<(u64, Reply)>,
+}
+
+#[derive(Default)]
+pub struct History {
+    pub all: Vec<Asked>,
+    moment: u64,
+}
+
+pub struct Group {
+    nodes: Vec<Node>,
+    list: String,
+    letters: Vec<Letter>,
+    /// Nothing goes from the first to the second.
+    cut: Vec<Vec<bool>>,
+    pub now: u64,
+    dice: Dice,
+    /// Who waits for which answer: node, start and number give the place in the history.
+    waiting: BTreeMap<(usize, usize, u64), usize>,
+    pub history: History,
+    /// Letters can take up to so many milliseconds.
+    pub slow: usize,
+    /// Now and then a letter gets lost, comes twice or takes much longer.
+    pub rough: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum GroupAct {
+    Run(u16),
+    /// To this node: writes or gets of a few keys.
+    Ask {
+        node: usize,
+        ops: Vec<(u8, u8)>,
+    },
+    /// The program is killed, or the power goes too.
+    Stop {
+        node: usize,
+        power: bool,
+    },
+    Start(usize),
+    /// The way from one to the other is cut, or works again.
+    Way {
+        from: usize,
+        to: usize,
+        works: bool,
+    },
+    /// This node hears nobody and nobody hears it.
+    Alone(usize),
+    AllWays,
+    /// After so many steps on the disk something happens. Then the power fails, or not.
+    Trouble {
+        node: usize,
+        after: usize,
+        what: Trouble,
+        part: usize,
+        power: bool,
+    },
+    /// The folder is lost, and the node starts with an empty one, while all the others are there.
+    Lose(usize),
+}
+
+impl Group {
+    pub fn new(nodes: usize, seed: u64) -> Group {
+        let mut dice = Dice::new(seed);
+        let nodes = (0..nodes).map(|_| Node {
+            disk: Sim::default(),
+            member: None,
+            starts: 0,
+            clock_from: dice.below(1_000_000) as u64 + 1,
+            clock_speed: 980 + dice.below(41) as u64,
+            said: Vec::new(),
+        });
+        let nodes: Vec<Node> = nodes.collect();
+        let count = nodes.len();
+        Group {
+            nodes,
+            list: LIST[..count].join(","),
+            letters: Vec::new(),
+            cut: vec![vec![false; count]; count],
+            now: 0,
+            dice,
+            waiting: BTreeMap::new(),
+            history: History::default(),
+            slow: 5,
+            rough: false,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    pub fn disk(&self, node: usize) -> &Sim {
+        &self.nodes[node].disk
+    }
+
+    pub fn member(&self, node: usize) -> Option<&Member<Sim>> {
+        self.nodes[node].member.as_ref()
+    }
+
+    pub fn runs(&self, node: usize) -> bool {
+        self.nodes[node].member.is_some()
+    }
+
+    pub fn said(&self, node: usize) -> &[String] {
+        &self.nodes[node].said
+    }
+
+    pub fn leader(&self) -> Option<usize> {
+        let leads = |n: &usize| self.member(*n).is_some_and(Member::is_leader);
+        let term = |n: &usize| self.member(*n).unwrap().journal().promise().term;
+        (0..self.len()).filter(leads).max_by_key(term)
+    }
+
+    fn clock(&self, node: usize) -> u64 {
+        let node = &self.nodes[node];
+        node.clock_from + self.now * node.clock_speed / 1000
+    }
+
+    pub fn start(&mut self, node: usize) {
+        if self.runs(node) {
+            return;
+        }
+        let seed = (self.dice.below(usize::MAX) as u64) ^ ((node as u64) << 32);
+        self.nodes[node].clock_from = self.dice.below(1_000_000) as u64 + 1;
+        let now = self.clock(node);
+        let disk = self.nodes[node].disk.clone();
+        self.nodes[node].starts += 1;
+        match Member::open(disk, node, &self.list, seed, now) {
+            Ok(member) => self.nodes[node].member = Some(member),
+            Err(e) => return self.died(node, e),
+        }
+        self.links();
+    }
+
+    pub fn start_all(&mut self) {
+        (0..self.len()).for_each(|node| self.start(node));
+    }
+
+    fn died(&mut self, node: usize, e: Error) {
+        let disk = &self.nodes[node].disk;
+        assert!(
+            matches!(e, Error::Io(..)) && (disk.had_trouble() || disk.is_stopped()),
+            "node {node} ended without a reason: {e}"
+        );
+        self.stop(node, false);
+    }
+
+    pub fn stop(&mut self, node: usize, power: bool) {
+        let this = &mut self.nodes[node];
+        this.member = None;
+        if power {
+            this.disk.power_cut(&mut self.dice);
+        } else {
+            this.disk.restart();
+        }
+        self.waiting.retain(|(at, ..), _| *at != node);
+        self.links();
+    }
+
+    pub fn set_way(&mut self, from: usize, to: usize, works: bool) {
+        self.cut[from][to] = !works;
+        self.links();
+    }
+
+    pub fn alone(&mut self, node: usize) {
+        for other in 0..self.len() {
+            self.cut[node][other] = true;
+            self.cut[other][node] = true;
+        }
+        self.links();
+    }
+
+    pub fn all_ways(&mut self) {
+        self.cut = vec![vec![false; self.len()]; self.len()];
+        self.links();
+    }
+
+    fn links(&mut self) {
+        for from in 0..self.len() {
+            for to in 0..self.len() {
+                // A connection needs both directions.
+                let cut = self.cut[from][to] || self.cut[to][from];
+                let works = self.runs(to) && !cut;
+                if let Some(member) = &mut self.nodes[from].member {
+                    if from != to {
+                        member.link(to, works);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The folder is gone. The next start finds an empty one.
+    pub fn lose(&mut self, node: usize) {
+        self.stop(node, true);
+        self.nodes[node].disk = Sim::default();
+    }
+
+    pub fn ask(&mut self, node: usize, ops: Vec<Op>) -> usize {
+        let place = self.history.all.len();
+        self.history.moment += 1;
+        self.history.all.push(Asked {
+            ops: ops.clone(),
+            asked: self.history.moment,
+            heard: None,
+        });
+        let now = self.clock(node);
+        let this = &mut self.nodes[node];
+        if let Some(member) = &mut this.member {
+            member.ask(place as u64, ops, now);
+            self.waiting
+                .insert((node, this.starts, place as u64), place);
+        }
+        place
+    }
+
+    pub fn heard(&self, place: usize) -> Option<&Reply> {
+        let heard = self.history.all[place].heard.as_ref();
+        heard.map(|(_, reply)| reply)
+    }
+
+    /// Asks until there is another answer than `retry`, one node after the other, for 10 seconds.
+    pub fn insist(&mut self, nodes: &[usize], ops: Vec<Op>) -> Vec<Answer> {
+        let end = self.now + 10_000;
+        for node in nodes.iter().cycle() {
+            let place = self.ask(*node, ops.clone());
+            while self.heard(place).is_none() && self.now < end && self.runs(*node) {
+                self.run(10);
+            }
+            if let Some(Reply::Answers(answers)) = self.heard(place) {
+                return answers.clone();
+            }
+            assert!(self.now < end, "only retry for 10 seconds");
+            self.run(10);
+        }
+        unreachable!("there is a node")
+    }
+
+    pub fn run(&mut self, milliseconds: u64) {
+        let end = self.now + milliseconds;
+        while self.now < end {
+            self.now += 1 + self.dice.below(20) as u64;
+            // What arrives now, in any order for each node.
+            let now = self.now;
+            let (mut there, later) = std::mem::take(&mut self.letters)
+                .into_iter()
+                .partition::<Vec<_>, _>(|letter| letter.at <= now);
+            self.letters = later;
+            there.sort_by_key(|letter| letter.at);
+            for node in 0..self.len() {
+                let clock = self.clock(node);
+                let this = &mut self.nodes[node];
+                let Some(member) = &mut this.member else {
+                    continue;
+                };
+                let mine = there.iter().filter(|l| l.to == node);
+                let mine = mine.filter(|l| l.to_start == this.starts);
+                let mut done = Ok(());
+                for letter in mine {
+                    let (start, bytes) = letter.bytes.split_first_chunk::<FRAME>().unwrap();
+                    let (len, check) = frame(*start);
+                    assert_eq!(len, bytes.len());
+                    let message = Message::from_bytes(bytes, check).expect("its own bytes");
+                    done = done.and_then(|()| member.message(clock, message));
+                }
+                done = done
+                    .and_then(|()| member.tick(clock))
+                    .and_then(|()| member.round(clock));
+                // What it had to say before the trouble is right, but may still be inside.
+                let out = match done {
+                    Ok(()) => member.take_out(),
+                    Err(_) if self.dice.below(2) == 0 => member.take_out(),
+                    Err(_) => Vec::new(),
+                };
+                self.carry(node, out);
+                if let Err(e) = done {
+                    self.died(node, e);
+                }
+            }
+        }
+    }
+
+    fn carry(&mut self, from: usize, out: Vec<Out>) {
+        for out in out {
+            match out {
+                Out::Say(what) => self.nodes[from].said.push(what),
+                Out::Answer(number, reply) => {
+                    let key = (from, self.nodes[from].starts, number);
+                    let place = self.waiting.remove(&key).expect("answered once");
+                    self.history.moment += 1;
+                    let asked = &mut self.history.all[place];
+                    if let Reply::Answers(answers) = &reply {
+                        let writes = !asked.ops[0].is_get();
+                        assert!(!writes || answers.len() == asked.ops.len());
+                    }
+                    asked.heard = Some((self.history.moment, reply));
+                }
+                Out::Send(to, message) => {
+                    if self.cut[from][to] || self.cut[to][from] || !self.runs(to) {
+                        continue;
+                    }
+                    // What is on its way comes also when the way is cut or the sender died, sooner or
+                    // later, or never. Only what would do something twice comes once at most.
+                    let forward = matches!(message.body, Body::Forward { .. });
+                    let copies = match self.dice.below(50) {
+                        _ if !self.rough => 1,
+                        0 => 0,
+                        1 if !forward => 2,
+                        _ => 1,
+                    };
+                    for _ in 0..copies {
+                        let mut time = self.dice.below(self.slow + 1);
+                        if self.rough && self.dice.below(100) == 0 {
+                            time += self.dice.below(4000);
+                        }
+                        self.letters.push(Letter {
+                            at: self.now + time as u64,
+                            from,
+                            to,
+                            to_start: self.nodes[to].starts,
+                            bytes: message.to_bytes(),
+                        });
+                    }
+                }
+            }
+        }
+        // Sometimes a connection breaks and takes everything with it.
+        if self.rough && self.dice.below(2000) == 0 {
+            let to = self.dice.below(self.len());
+            self.letters.retain(|l| (l.from, l.to) != (from, to));
+        }
+    }
+
+    pub fn act(&mut self, act: &GroupAct) {
+        let count = self.len();
+        match act {
+            GroupAct::Run(time) => self.run(*time as u64),
+            GroupAct::Ask { node, ops } => {
+                let gets = ops.first().is_some_and(|(_, what)| *what >= 6);
+                let ops = ops.iter().enumerate().map(|(i, (key, what))| {
+                    let key = vec![b'a' + key % 3];
+                    match what {
+                        _ if gets => Op::Get(key),
+                        0 => Op::Del(key),
+                        // Each value is there only once.
+                        _ => Op::Put(key, format!("{}.{i}", self.history.all.len()).into()),
+                    }
+                });
+                let ops: Vec<Op> = ops.collect();
+                if !ops.is_empty() {
+                    self.ask(node % count, ops);
+                }
+            }
+            GroupAct::Stop { node, power } => {
+                if self.runs(node % count) {
+                    self.stop(node % count, *power);
+                }
+            }
+            GroupAct::Start(node) => self.start(node % count),
+            GroupAct::Way { from, to, works } => self.set_way(from % count, to % count, *works),
+            GroupAct::Alone(node) => self.alone(node % count),
+            GroupAct::AllWays => self.all_ways(),
+            GroupAct::Trouble {
+                node,
+                after,
+                what,
+                part,
+                power,
+            } => {
+                let node = node % count;
+                if self.runs(node) {
+                    self.nodes[node].disk.trouble(*after, *what, *part);
+                    self.run(300);
+                    if !self.runs(node) && *power {
+                        self.nodes[node].disk.power_cut(&mut self.dice);
+                    }
+                }
+            }
+            GroupAct::Lose(node) => {
+                let node = node % count;
+                let others: Vec<usize> = (0..count).filter(|n| *n != node).collect();
+                // The others have to be there, and none of them may still miss what it lost itself.
+                let there = |n: &usize| self.member(*n).is_some_and(Member::has_all);
+                let quiet = self.cut.iter().flatten().all(|cut| !cut);
+                if count > 1 && quiet && others.iter().all(there) {
+                    others.iter().for_each(|n| self.nodes[*n].disk.restart());
+                    self.lose(node);
+                    self.start(node);
+                    let end = self.now + 10_000;
+                    while !self.member(node).is_some_and(Member::is_sure) {
+                        assert!(self.now < end, "it doesn't take part again");
+                        self.run(20);
+                    }
+                }
+            }
+        }
+    }
+
+    /// All trouble is over. Everything works again within 10 seconds, all nodes agree, and all answers fit
+    /// what they agreed on.
+    pub fn check(mut self) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        self.all_ways();
+        (self.slow, self.rough) = (20, false);
+        for node in 0..self.len() {
+            self.nodes[node].disk.restart();
+            self.start(node);
+        }
+        self.insist(&[0], vec![Op::Get(b"a".to_vec())]);
+        // Every line has its answer now, and nothing old is on its way.
+        self.run(8000);
+        assert!(
+            self.waiting.is_empty(),
+            "somebody waits for an answer for ever"
+        );
+        let end = self.now + 20_000;
+        let agreed = |group: &Group| {
+            let journals = || {
+                group
+                    .nodes
+                    .iter()
+                    .map(|n| n.member.as_ref().unwrap().journal())
+            };
+            let last = journals().next().unwrap().last();
+            journals().all(|j| j.last() == last && j.settled() == last.index)
+        };
+        while !agreed(&self) {
+            assert!(self.now < end, "they don't agree");
+            self.run(50);
+        }
+        // Then all is on the disks too.
+        self.run(2000);
+        let writes = |node: &Node| {
+            let entries = node.member.as_ref().unwrap().journal();
+            let entries = entries.entries(1, usize::MAX).unwrap().into_iter();
+            entries
+                .filter_map(|entry| match entry.what {
+                    What::Start(_) => None,
+                    What::Put(key, value) => Some((key, Some(value))),
+                    What::Del(key) => Some((key, None)),
+                })
+                .collect::<Vec<_>>()
+        };
+        let list = writes(&self.nodes[0]);
+        let mut pairs = BTreeMap::new();
+        for (key, value) in &list {
+            match value {
+                Some(value) => pairs.insert(key.clone(), value.clone()),
+                None => pairs.remove(key),
+            };
+        }
+        for (i, node) in self.nodes.iter().enumerate() {
+            assert!(writes(node) == list, "node {i} has another list");
+            let journal = node.member.as_ref().unwrap().journal();
+            assert_eq!(journal.pairs().unwrap(), pairs, "node {i}");
+            // `get` and `scan` show the same.
+            assert_eq!(crate::list(&node.disk).unwrap(), pairs, "node {i}, stopped");
+            let file = node.disk.read(minikv::node::journal::FILE).unwrap();
+            assert_eq!(file[..NAME.len()], NAME[..]);
+        }
+        self.history.check(&list);
+        list
+    }
+}
+
+impl History {
+    /// Do all answers fit this one order of all writes?
+    pub fn check(&self, list: &[(Vec<u8>, Option<Vec<u8>>)]) {
+        // Where in the list is each write? Its value says that if it was asked only once. Otherwise only
+        // the answer does.
+        let mut times: BTreeMap<&[u8], usize> = BTreeMap::new();
+        for op in self.all.iter().flat_map(|asked| &asked.ops) {
+            if let Op::Put(_, value) = op {
+                *times.entry(value).or_default() += 1;
+            }
+        }
+        let mut places: BTreeMap<&[u8], usize> = BTreeMap::new();
+        for (i, (_, value)) in list.iter().enumerate() {
+            if let Some(value) = value.as_ref().filter(|value| times[&value[..]] == 1) {
+                assert!(places.insert(value, i + 1).is_none(), "done twice");
+            }
+        }
+        // For each write: when it was asked and heard of, and its place.
+        let mut writes = Vec::new();
+        for asked in self.all.iter().filter(|asked| !asked.ops[0].is_get()) {
+            let heard = asked.heard.as_ref();
+            for (i, op) in asked.ops.iter().enumerate() {
+                let mut place = match op {
+                    Op::Put(_, value) => places.get(&value[..]).copied(),
+                    _ => None,
+                };
+                if let Some((_, Reply::Answers(answers))) = heard {
+                    let Answer::Ok(number) = answers[i] else {
+                        panic!("a write gets ok, not {:?}", answers[i]);
+                    };
+                    let expected = match op {
+                        Op::Put(key, value) => (key.clone(), Some(value.clone())),
+                        Op::Del(key) | Op::Get(key) => (key.clone(), None),
+                    };
+                    assert_eq!(list[number as usize - 1], expected, "ok {number}");
+                    place = Some(number as usize);
+                }
+                if let Some((_, Reply::Refused)) = heard {
+                    assert_eq!(place, None, "{op:?} was refused");
+                }
+                if let Some(place) = place {
+                    let heard = heard.map_or(u64::MAX, |(heard, _)| *heard);
+                    writes.push((asked.asked, heard, place));
+                }
+            }
+        }
+        // Whatever was asked after somebody heard of a write comes behind it. Also after `retry`.
+        let mut by_asked = writes.clone();
+        by_asked.sort_unstable();
+        let mut by_heard: Vec<_> = writes
+            .iter()
+            .map(|(_, heard, place)| (*heard, *place))
+            .collect();
+        by_heard.sort_unstable();
+        let (mut next, mut highest) = (0, 0);
+        for (asked, _, place) in &by_asked {
+            while next < by_heard.len() && by_heard[next].0 < *asked {
+                highest = highest.max(by_heard[next].1);
+                next += 1;
+            }
+            assert!(
+                *place > highest,
+                "write {place} came late, behind {highest}"
+            );
+        }
+        // Each `get` shows the list up to some place: not in front of what was known when it was asked,
+        // and not behind what was only asked after its answer. `known`: when, and up to which place.
+        let answered = |a: &&Asked| matches!(a.heard, Some((_, Reply::Answers(_))));
+        let oks = self.all.iter().filter(answered);
+        let oks = oks.filter(|a| !a.ops[0].is_get());
+        let mut known: Vec<(u64, usize)> = Vec::new();
+        for asked in oks {
+            if let Some((heard, Reply::Answers(answers))) = &asked.heard {
+                for answer in answers {
+                    if let Answer::Ok(number) = answer {
+                        known.push((*heard, *number as usize));
+                    }
+                }
+            }
+        }
+        for get in self.all.iter().filter(|a| a.ops[0].is_get()) {
+            let Some((heard, Reply::Answers(answers))) = &get.heard else {
+                continue;
+            };
+            let before = known.iter().filter(|(at, _)| *at < get.asked);
+            let from = before.map(|(_, place)| *place).max().unwrap_or(0);
+            let after = writes.iter().filter(|(asked, ..)| asked > heard);
+            let to = after.map(|(.., place)| *place).min().unwrap_or(usize::MAX);
+            let to = to.min(list.len() + 1);
+            let mut there: BTreeMap<&[u8], &[u8]> = BTreeMap::new();
+            let mut change = |place: usize| {
+                let (key, value) = &list[place - 1];
+                match value {
+                    Some(value) => there.insert(key, value),
+                    None => there.remove(&key[..]),
+                };
+                there.clone()
+            };
+            let mut now = BTreeMap::new();
+            for place in 1..=from {
+                now = change(place);
+            }
+            let mut place = from;
+            let fits = |there: &BTreeMap<&[u8], &[u8]>| {
+                get.ops.iter().zip(answers).all(|(op, answer)| {
+                    let (Op::Get(key) | Op::Del(key) | Op::Put(key, _)) = op;
+                    match answer {
+                        Answer::Value(value) => there.get(&key[..]) == Some(&&value[..]),
+                        Answer::Missing => !there.contains_key(&key[..]),
+                        Answer::Ok(_) => false,
+                    }
+                })
+            };
+            while !fits(&now) {
+                place += 1;
+                assert!(place < to, "{get:?} doesn't fit places {from} to {to}");
+                now = change(place);
+            }
+            known.push((*heard, place));
+        }
+    }
+}

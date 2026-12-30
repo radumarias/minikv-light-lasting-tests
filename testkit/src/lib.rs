@@ -1,6 +1,8 @@
 //! For the tests and the fuzz targets: a folder in memory that can be stopped at any moment, with a
 //! clock that can be set, and a simple model of what a store has to answer.
 
+pub mod group;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -371,6 +373,14 @@ impl Folder for Sim {
     }
 
     fn sync_parents(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn share(&self, _file: &SimFile) -> io::Result<bool> {
+        Ok(true)
+    }
+
+    fn unshare(&self, _file: &SimFile) -> io::Result<()> {
         Ok(())
     }
 

@@ -7,6 +7,10 @@ pub enum Error {
     Usage(String),
     /// What is in the folder isn't what was stored there. Exit code 3.
     Damaged(String),
+    /// The same for the folder of a node, which has to be mended in another way. Exit code 3.
+    DamagedNode(String),
+    /// This can't be done with this folder, or not now. Exit code 3.
+    Refused(String),
     /// The disk, the input or the output fails. Exit code 3.
     Io(String, io::Error),
 }
@@ -17,7 +21,7 @@ impl Error {
     pub fn exit_code(&self) -> u8 {
         match self {
             Error::Usage(_) => 2,
-            Error::Damaged(_) | Error::Io(..) => 3,
+            _ => 3,
         }
     }
 }
@@ -30,6 +34,12 @@ impl fmt::Display for Error {
                 f,
                 "the store is damaged: {what}. Nothing was changed; put back a backup of the folder"
             ),
+            Error::DamagedNode(what) => write!(
+                f,
+                "the files of this node are damaged: {what}. Nothing was changed. While all the other \
+                 nodes of its group run, start it again with an empty folder: it gets everything from them"
+            ),
+            Error::Refused(what) => write!(f, "{what}"),
             Error::Io(doing, e) => write!(f, "{doing}: {e}"),
         }
     }

@@ -16,7 +16,11 @@ use std::collections::{BTreeMap, HashMap};
 use crate::crc;
 use crate::error::{Doing, Error, Result};
 use crate::folder::{DataFile, Folder};
-use crate::format::{self, Change, Checked, GroupWriter, Place, State, Time, LOG_START, STATE_LEN};
+use crate::format::{
+    self, Change, Checked, GroupWriter, Name, Place, State, Time, NAME, STATE_LEN,
+};
+use crate::log::Log;
+use crate::node::journal;
 
 /// Everything that was stored.
 pub const DATA: &str = "minikv.data";
@@ -37,6 +41,10 @@ type Add<'a> = &'a mut dyn FnMut(&[u8], &[u8], Option<Time>) -> Result<()>;
 
 /// Opens the data file. `None` if no store was ever made here.
 fn open_data<F: Folder>(folder: &F, write: bool) -> Result<Option<F::File>> {
+    if folder.exists(journal::FILE).doing("opening the store")? {
+        let what = "this folder belongs to a node: only the node itself changes it";
+        return Err(Error::Refused(what.into()));
+    }
     if let Some(file) = folder.open(DATA, write).doing("opening the store")? {
         return Ok(Some(file));
     }
@@ -46,12 +54,42 @@ fn open_data<F: Folder>(folder: &F, write: bool) -> Result<Option<F::File>> {
     Ok(None)
 }
 
+/// What a stopped node knows, if this is the folder of one.
+fn list_of_node<F: Folder>(folder: &F) -> Result<Option<Listing<F::File>>> {
+    let file = folder.open(journal::FILE, false);
+    let Some(file) = file.doing("opening the folder of the node")? else {
+        return Ok(None);
+    };
+    if !folder
+        .share(&file)
+        .doing("opening the folder of the node")?
+    {
+        let what = "the node of this folder is running: ask it, or stop it first";
+        return Err(Error::Refused(what.into()));
+    }
+    let places = journal::settled_places::<F>(&file)?;
+    make_safe(&file)?;
+    // The node only adds to its file. It may start while somebody still prints.
+    folder.unshare(&file).doing("reading the store")?;
+    let value_at = journal::value_at::<F>;
+    Ok(Some(Listing {
+        file,
+        places,
+        value_at,
+    }))
+}
+
 pub fn get<F: Folder>(folder: &F, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    if let Some(list) = list_of_node(folder)? {
+        let place = list.places.get(key);
+        let value = place.map(|place| (list.value_at)(&list.file, key, *place));
+        return value.transpose();
+    }
     let Some(file) = open_data(folder, false)? else {
         return Ok(None);
     };
     let mut found = None;
-    format::check(&file, &mut |change| {
+    format::check(&file, NAME, &mut |change| {
         if change.key == key {
             found = change.value.map(|value| (value.to_vec(), change.place));
         }
@@ -66,24 +104,34 @@ pub fn get<F: Folder>(folder: &F, key: &[u8]) -> Result<Option<Vec<u8>>> {
 pub struct Listing<F> {
     file: F,
     places: BTreeMap<Vec<u8>, Place>,
+    /// The way to read one of them.
+    value_at: fn(&F, &[u8], Place) -> Result<Vec<u8>>,
 }
 
 /// `None` if there is no store.
 pub fn list<F: Folder>(folder: &F) -> Result<Option<Listing<F::File>>> {
+    if let Some(list) = list_of_node(folder)? {
+        return Ok(Some(list));
+    }
     let Some(file) = open_data(folder, false)? else {
         return Ok(None);
     };
     let (_, mut places) = check_and_list(&file)?;
     make_safe(&file)?;
     leave_out_ended(&mut places, folder.now());
-    Ok(Some(Listing { file, places }))
+    let value_at = format::value_at;
+    Ok(Some(Listing {
+        file,
+        places,
+        value_at,
+    }))
 }
 
 impl<F: DataFile> Listing<F> {
     /// Hands over every key and its value, sorted by the bytes of the keys. Needs no lock.
     pub fn each(&self, take: Take<'_>) -> Result<()> {
         for (key, place) in &self.places {
-            take(key, &format::value_at(&self.file, key, *place)?)?;
+            take(key, &(self.value_at)(&self.file, key, *place)?)?;
         }
         Ok(())
     }
@@ -105,7 +153,7 @@ fn make_safe<D: DataFile>(file: &D) -> Result<()> {
 fn check_and_measure<F: Folder>(folder: &F, file: &F::File) -> Result<(Checked, Option<Sizes>)> {
     let big = file.size().doing("reading the store")? > folder.small_file();
     let mut sizes = big.then(Sizes::default);
-    let checked = format::check(file, &mut |change| {
+    let checked = format::check(file, NAME, &mut |change| {
         if let Some(sizes) = &mut sizes {
             sizes.add_change(change);
         }
@@ -120,7 +168,7 @@ fn leave_out_ended(places: &mut BTreeMap<Vec<u8>, Place>, now: Time) {
 /// Where the newest value of each key is, also if it has ended.
 fn check_and_list<D: DataFile>(file: &D) -> Result<(Checked, BTreeMap<Vec<u8>, Place>)> {
     let mut places = BTreeMap::new();
-    let checked = format::check(file, &mut |change| {
+    let checked = format::check(file, NAME, &mut |change| {
         if change.value.is_none() {
             places.remove(change.key);
         } else if let Some(place) = places.get_mut(change.key) {
@@ -157,7 +205,7 @@ struct Size {
 impl Sizes {
     fn of_file<D: DataFile>(file: &D) -> Result<Sizes> {
         let mut sizes = Sizes::default();
-        format::check(file, &mut |change| sizes.add_change(change))?;
+        format::check(file, NAME, &mut |change| sizes.add_change(change))?;
         Ok(sizes)
     }
 
@@ -218,10 +266,7 @@ impl Sizes {
 /// Changes a store. After an error it must not be used any more.
 pub struct Writer<'f, F: Folder> {
     folder: &'f F,
-    file: F::File,
-    checked: Checked,
-    /// Nothing was written through this `Writer` yet.
-    fresh: bool,
+    log: Log<F::File>,
     /// Only for a file that isn't small.
     sizes: Option<Sizes>,
     /// Making the file small failed. Not once more before it has got this big.
@@ -297,18 +342,16 @@ impl<'f, F: Folder> Writer<'f, F> {
     pub fn open(folder: &'f F) -> Result<Self> {
         let file = match open_data(folder, true)? {
             Some(file) => file,
-            None => write_data(folder, None, 0, &mut |_| Ok(()))?.0,
+            None => make_file(folder, &STORE, None, 0, &mut |_| Ok(()))?.0,
         };
         let (checked, sizes) = check_and_measure(folder, &file)?;
         clean_up(folder);
         if !folder.exists(NOTE).doing("opening the store")? {
-            finish_making(folder).doing("making the store")?;
+            finish_making(folder, NOTE_TEXT).doing("making the store")?;
         }
         Ok(Writer {
             folder,
-            file,
-            checked,
-            fresh: true,
+            log: Log::new(file, checked),
             sizes,
             try_again_at: 0,
         })
@@ -316,7 +359,7 @@ impl<'f, F: Folder> Writer<'f, F> {
 
     /// The number of the last write.
     pub fn writes(&self) -> u64 {
-        self.checked.state.writes
+        self.log.state().writes
     }
 
     /// Call this after the lock was given away for a while: somebody else may have changed the store.
@@ -324,9 +367,9 @@ impl<'f, F: Folder> Writer<'f, F> {
         if !self.nothing_changed().doing("reading the store")? {
             let file = open_data(self.folder, true)?
                 .ok_or_else(|| Error::Damaged(format!("the file {DATA} is missing")))?;
-            (self.checked, self.sizes) = check_and_measure(self.folder, &file)?;
-            self.file = file;
-            self.fresh = true;
+            let (checked, sizes) = check_and_measure(self.folder, &file)?;
+            self.log = Log::new(file, checked);
+            self.sizes = sizes;
             self.try_again_at = 0;
         }
         Ok(())
@@ -335,15 +378,16 @@ impl<'f, F: Folder> Writer<'f, F> {
     fn nothing_changed(&self) -> std::io::Result<bool> {
         // A longer file can hold a group that a stopped program left, whole but without its slot. It
         // counts, and `get` may have shown it already.
-        if self.checked.unfinished
-            || !self.folder.is_current(DATA, &self.file)?
-            || self.file.size()? != self.checked.state.end
+        let (file, checked) = (&self.log.file, self.log.checked);
+        if checked.unfinished
+            || !self.folder.is_current(DATA, file)?
+            || file.size()? != checked.state.end
         {
             return Ok(false);
         }
-        for state in [self.checked.before, self.checked.state] {
+        for state in [checked.before, checked.state] {
             let mut slot = [0; STATE_LEN];
-            self.file.read_at(&mut slot, state.slot_at())?;
+            file.read_at(&mut slot, state.slot_at())?;
             if slot != state.to_bytes() {
                 return Ok(false);
             }
@@ -354,11 +398,11 @@ impl<'f, F: Folder> Writer<'f, F> {
     /// Carries out the changes, all or none. When this returns, they are safe, and so is everything
     /// that was written before them, also if there are no changes.
     pub fn write(&mut self, batch: &Batch) -> Result<()> {
-        self.settle().doing("writing to the store")?;
+        self.log.settle(self.folder).doing("writing to the store")?;
         if batch.is_empty() {
-            return self.file.sync().doing("writing to the store");
+            return self.log.file.sync().doing("writing to the store");
         }
-        let before = self.checked.state;
+        let before = self.log.state();
         let mut group = GroupWriter::new(before);
         let now = self.folder.now();
         for change in batch.last_ones() {
@@ -380,25 +424,8 @@ impl<'f, F: Folder> Writer<'f, F> {
             .checked_add(batch.len() as u64)
             .ok_or_else(|| Error::Damaged("the number of the last write is too big".into()))?;
         group.end(before.groups + 1, writes);
-        let state = State {
-            groups: before.groups + 1,
-            writes,
-            end: before.end + group.bytes.len() as u64,
-            check: group.check(),
-        };
-
-        if let Err(e) = self.append(&group.bytes) {
-            // Take away what got there. If this fails too, it is just something that was cut off.
-            let _ = self.file.set_size(before.end);
-            return Err(e).doing("writing to the store, so this change was not made");
-        }
-        self.write_slot(state)
-            .doing("writing to the store, so it is not sure that this change was made")?;
-        self.checked = Checked {
-            state,
-            before,
-            unfinished: false,
-        };
+        let state = group.state(before.groups + 1, writes);
+        self.log.add(&group.bytes, state)?;
         // The change is made. If this fails, a later one tries again.
         let _ = self.make_small_if_too_big();
         Ok(())
@@ -406,12 +433,12 @@ impl<'f, F: Folder> Writer<'f, F> {
 
     /// Too big is: more than four times what still counts, and a bit.
     fn make_small_if_too_big(&mut self) -> Result<()> {
-        let (end, small) = (self.checked.state.end, self.folder.small_file());
+        let (end, small) = (self.log.state().end, self.folder.small_file());
         if end <= small || end < self.try_again_at {
             return Ok(());
         }
         if self.sizes.is_none() {
-            self.sizes = Some(Sizes::of_file(&self.file)?);
+            self.sizes = Some(Sizes::of_file(&self.log.file)?);
         }
         let sizes = self.sizes.as_mut().unwrap();
         if sizes.are_at_least((end - small).div_ceil(4), self.folder.now()) {
@@ -423,46 +450,6 @@ impl<'f, F: Folder> Writer<'f, F> {
         Ok(())
     }
 
-    fn append(&self, group: &[u8]) -> std::io::Result<()> {
-        let end = self.checked.state.end;
-        if self.file.size()? > end {
-            self.file.set_size(end)?;
-        }
-        self.file.write_at(group, end)?;
-        self.file.sync()
-    }
-
-    fn write_slot(&self, state: State) -> std::io::Result<()> {
-        self.file.write_at(&state.to_bytes(), state.slot_at())?;
-        self.file.sync()
-    }
-
-    /// Before the first change: whatever an earlier program began has to be safe first.
-    fn settle(&mut self) -> std::io::Result<()> {
-        if !self.fresh {
-            return Ok(());
-        }
-        let Checked { state, before, .. } = self.checked;
-        if state.groups == 1 {
-            // The file is new. If whoever made it was stopped, its name may not be safe yet.
-            self.folder.sync()?;
-        }
-        if self.checked.unfinished {
-            // Written once more, because after a failed sync the system may take it for safe.
-            let mut group = vec![0; (state.end - before.end) as usize];
-            let got = self.file.read_at(&mut group, before.end)?;
-            self.file.write_at(&group[..got], before.end)?;
-            self.file.sync()?;
-            self.write_slot(state)?;
-            self.checked.unfinished = false;
-        } else {
-            // The same bytes once more, for the same reason. The next sync covers them.
-            self.file.write_at(&state.to_bytes(), state.slot_at())?;
-        }
-        self.fresh = false;
-        Ok(())
-    }
-
     /// Writes a new file with only what is there now, and puts it in place of the old one.
     pub fn compact(&mut self) -> Result<()> {
         self.rewrite(false)
@@ -470,23 +457,21 @@ impl<'f, F: Folder> Writer<'f, F> {
 
     /// `by_itself`: nobody said `compact`, so nobody may lose their access to the file.
     fn rewrite(&mut self, by_itself: bool) -> Result<()> {
-        let (checked, mut places) = check_and_list(&self.file)?;
+        let (checked, mut places) = check_and_list(&self.log.file)?;
         leave_out_ended(&mut places, self.folder.now());
-        let old = &self.file;
+        let old = &self.log.file;
         let writes = checked.state.writes;
         let like = Some(Like {
             file: old,
             same_access: by_itself,
         });
-        let (file, checked) = write_data(self.folder, like, writes, &mut |add| {
+        let (file, checked) = make_file(self.folder, &STORE, like, writes, &mut |add| {
             for (key, place) in &places {
                 add(key, &format::value_at(old, key, *place)?, place.until)?;
             }
             Ok(())
         })?;
-        self.checked = checked;
-        self.file = file;
-        self.fresh = true;
+        self.log = Log::new(file, checked);
         self.sizes = None;
         self.folder.sync().doing("compacting the store")
     }
@@ -507,70 +492,96 @@ struct Like<'a, D> {
     same_access: bool,
 }
 
+/// The names that belong to a kind of store.
+pub struct Kind {
+    /// Its file, and the next one while that is written.
+    pub data: &'static str,
+    pub new_data: &'static str,
+    pub format: &'static Name,
+}
+
+const STORE: Kind = Kind {
+    data: DATA,
+    new_data: NEW_DATA,
+    format: NAME,
+};
+
 /// Makes a whole data file under another name, and gives it its name when it is safe and checks out.
-fn write_data<F: Folder>(
+fn make_file<F: Folder>(
     folder: &F,
+    kind: &Kind,
     old: Option<Like<'_, F::File>>,
     writes: u64,
     fill: &mut dyn FnMut(Add<'_>) -> Result<()>,
 ) -> Result<(F::File, Checked)> {
-    let made = fill_new_data(folder, old, writes, fill);
+    let made = fill_new_file(folder, kind, old, writes, fill);
     if made.is_err() {
-        let _ = folder.remove(NEW_DATA);
+        let _ = folder.remove(kind.new_data);
     }
     made
 }
 
-fn fill_new_data<F: Folder>(
+/// The first file of a kind of store, with these keys and values as its first group.
+pub fn make_first_file<F: Folder>(
     folder: &F,
+    kind: &Kind,
+    note: &[u8],
+    changes: &[(&[u8], &[u8])],
+) -> Result<F::File> {
+    let writes = changes.len() as u64;
+    let (file, _) = make_file(folder, kind, None, writes, &mut |add| {
+        changes.iter().try_for_each(|(k, v)| add(k, v, None))
+    })?;
+    finish_making(folder, note).doing("making the store")?;
+    Ok(file)
+}
+
+fn fill_new_file<F: Folder>(
+    folder: &F,
+    kind: &Kind,
     old: Option<Like<'_, F::File>>,
     writes: u64,
     fill: &mut dyn FnMut(Add<'_>) -> Result<()>,
 ) -> Result<(F::File, Checked)> {
     const DOING: &str = "writing a new file for the store";
     let file = folder
-        .create(NEW_DATA, old.as_ref().map(|old| old.file))
+        .create(kind.new_data, old.as_ref().map(|old| old.file))
         .doing(DOING)?;
     if let Some(old) = old.filter(|old| old.same_access) {
         if !folder.same_access(old.file, &file).doing(DOING)? {
             return Err(std::io::ErrorKind::PermissionDenied.into()).doing(DOING);
         }
     }
-    let mut at = LOG_START;
     let mut group = GroupWriter::new(State::EMPTY);
     fill(&mut |key, value, until| {
         group.change(key, Some(value), until);
         if group.bytes.len() >= 1 << 20 {
-            file.write_at(&group.bytes, at).doing(DOING)?;
-            at += group.bytes.len() as u64;
-            group.bytes.clear();
+            let (bytes, at) = group.take();
+            file.write_at(&bytes, at).doing(DOING)?;
         }
         Ok(())
     })?;
     group.end(1, writes);
-    file.write_at(&group.bytes, at).doing(DOING)?;
-    let first = State {
-        groups: 1,
-        writes,
-        end: at + group.bytes.len() as u64,
-        check: group.check(),
-    };
-    file.write_at(&format::head(first), 0).doing(DOING)?;
+    let first = group.state(1, writes);
+    let (bytes, at) = group.take();
+    file.write_at(&bytes, at).doing(DOING)?;
+    file.write_at(&format::head(kind.format, first), 0)
+        .doing(DOING)?;
     file.sync().doing(DOING)?;
-    let checked = format::check(&file, &mut |_| {})?;
+    let checked = format::check(&file, kind.format, &mut |_| {})?;
     if checked.state != first {
         return Err(std::io::Error::other("it reads back differently")).doing(DOING);
     }
-    folder.rename(NEW_DATA, DATA).doing(DOING)?;
+    folder.rename(kind.new_data, kind.data).doing(DOING)?;
     Ok((file, checked))
 }
 
 /// The data file is there. The note comes after it, and only when all names are safe.
-fn finish_making<F: Folder>(folder: &F) -> std::io::Result<()> {
+pub fn finish_making<F: Folder>(folder: &F, text: &[u8]) -> std::io::Result<()> {
     folder.sync()?;
     folder.sync_parents()?;
     let note = folder.create(NOTE, None)?;
-    note.write_at(NOTE_TEXT, 0)?;
+    note.write_at(text, 0)?;
     note.sync()?;
     folder.sync()
 }

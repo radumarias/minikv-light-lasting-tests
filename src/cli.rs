@@ -7,18 +7,22 @@ use std::os::unix::ffi::OsStrExt;
 use crate::error::{Doing, Error, Result};
 use crate::folder::{Folder, RealFolder};
 use crate::format::{MAX_KEY, MAX_VALUE};
+use crate::node::{self, run::Nodes};
 use crate::store::{self, Batch, Writer};
 
 const PRINTING: &str = "printing the answer";
 
 const USAGE: &str =
     "minikv <dir> put K V [ttl SECONDS] | del K | get K | scan | compact | load | batch
+minikv <dir> node ID ADDR,ADDR,...
 K has 1 to 1024 bytes, V has 0 to 1000000 bytes, SECONDS is a whole number from 1 to 1000000000.
 load reads lines from stdin: put K V, put K V ttl SECONDS, del K or compact.
-batch reads such lines too, but no compact, and makes all of these changes at once.";
+batch reads such lines too, but no compact, and makes all of these changes at once.
+node runs one node of a group of 1 to 7. ADDR is host:port, and ID is this node's place in the list,
+counted from 0.";
 
 /// The longest right line for `load`.
-const MAX_LINE: usize =
+pub const MAX_LINE: usize =
     "put ".len() + MAX_KEY + " ".len() + MAX_VALUE + TTL.len() + "1000000000".len();
 /// Stands between a value and its seconds.
 const TTL: &[u8] = b" ttl ";
@@ -104,11 +108,15 @@ fn run(args: &[OsString]) -> Result<u8> {
             }
             Ok(0)
         }
+        [b"node", id, list] => {
+            let nodes = Nodes::parse(id, list).map_err(Error::Usage)?;
+            node::run::run(dir, nodes)
+        }
         _ => Err(Error::Usage(USAGE.into())),
     }
 }
 
-fn sizes_fit(key: &[u8], value: &[u8]) -> Result<()> {
+pub fn sizes_fit(key: &[u8], value: &[u8]) -> Result<()> {
     if key.is_empty() || key.len() > MAX_KEY {
         return Err(Error::Usage(format!(
             "a key has 1 to {MAX_KEY} bytes, this one has {}",
