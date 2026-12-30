@@ -534,6 +534,33 @@ fn a_key_that_has_ended_is_gone_for_everybody() {
     assert!((5..55).contains(&early), "{early}");
 }
 
+/// The write is on its way for longer than the key has to live. It ends in time all the same.
+#[test]
+fn a_key_that_ends_before_its_put_is_settled() {
+    for seed in 0..20 {
+        let mut group = working(3, seed);
+        let leader = group.leader().unwrap();
+        (0..3)
+            .filter(|n| *n != leader)
+            .for_each(|n| group.set_disk_time(n, 1500));
+        group.ask(leader, put_for("lock", "anna", 1));
+        group.run(1500);
+        let place = match seed % 2 {
+            0 => group.ask(leader, get("lock")),
+            _ => group.ask(leader, swap("lock", "anna", "bert")),
+        };
+        group.run_until(|group| group.heard(place).is_some());
+        let right = [Answer::Missing, Answer::No][seed as usize % 2].clone();
+        assert_eq!(
+            group.heard(place),
+            Some(&Reply::Answers(vec![right])),
+            "{seed}"
+        );
+        (0..3).for_each(|n| group.set_disk_time(n, 0));
+        group.check();
+    }
+}
+
 /// The user's example: the lock can be taken over in time, and not afterwards, whichever node is asked.
 #[test]
 fn a_swap_of_a_key_with_an_end() {
