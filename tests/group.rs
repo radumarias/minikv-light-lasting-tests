@@ -554,6 +554,26 @@ fn a_slow_disk_makes_no_retry() {
     }
 }
 
+/// The leader's disk hangs. Whoever got `retry` there asks another node, which doesn't send the line to the
+/// old leader any more.
+#[test]
+fn a_hanging_disk_costs_only_one_retry() {
+    for seed in 0..40 {
+        let mut group = working(3, seed);
+        let leader = group.leader().unwrap();
+        group.run(300);
+        group.set_disk_time(leader, 10_000);
+        group.ask(leader, put("milk", "1"));
+        group.run(4500);
+        let start = group.now;
+        group.insist(&[(leader + 1) % 3], put("milk", "2"));
+        assert!(group.now < start + 3000, "{}", group.now - start);
+        group.set_disk_time(leader, 0);
+        group.run(6000);
+        group.check();
+    }
+}
+
 /// 50 clients with big values, and a network that carries 12 MB each second from every node. To be quick,
 /// everything here is a hundred times smaller.
 #[test]

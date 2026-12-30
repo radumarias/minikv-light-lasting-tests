@@ -935,7 +935,7 @@ impl<F: Folder> Member<F> {
                 self.forwarded.insert(number, forwarded);
             }
         }
-        if self.is_leader() || self.leader_to_ask().is_some() {
+        if self.is_leader() || self.leader_to_ask(now).is_some() {
             self.had_leader = now;
         }
 
@@ -1125,9 +1125,13 @@ impl<F: Folder> Member<F> {
         }
     }
 
-    /// The leader, its clock now, and when it was read, if lines can be passed on to it.
-    fn leader_to_ask(&self) -> Option<(usize, Clock, Clock)> {
+    /// The leader, its clock then, and when it was read, if lines can be passed on to it. Not if it has been
+    /// silent for a while: there may soon be another one, and what is on its way to this one has to wait.
+    fn leader_to_ask(&self, now: Clock) -> Option<(usize, Clock, Clock)> {
         let leader = self.leader.filter(|leader| self.links[*leader])?;
+        if now >= self.leader_heard + LOYAL {
+            return None;
+        }
         let (clock, heard) = self.leader_clock?;
         Some((leader, clock, heard))
     }
@@ -1172,7 +1176,7 @@ impl<F: Folder> Member<F> {
                 continue;
             }
             let bytes = ask.bytes();
-            let leader = self.leader_to_ask();
+            let leader = self.leader_to_ask(now);
             let Some((to, clock, heard)) =
                 leader.filter(|_| bytes <= self.limits.big || big < self.limits.forward)
             else {
