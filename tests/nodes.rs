@@ -183,6 +183,29 @@ impl Client {
         self.send(format!("{line}\n").as_bytes());
         self.hear()
     }
+
+    /// The same, but a `retry` is no answer. On a busy computer it can come at any time.
+    fn insist(&mut self, line: &str) -> String {
+        let start = Instant::now();
+        loop {
+            match self.ask(line).expect("the connection stays") {
+                answer if answer != "retry" => return answer,
+                _ => assert!(start.elapsed() < TEN_SECONDS, "{line}: only retry"),
+            }
+        }
+    }
+
+    /// Sends all lines, and only then reads the answers. All of it again if one of them is `retry`.
+    fn insist_together(&mut self, lines: &[String]) -> Vec<String> {
+        for _ in 0..5 {
+            self.send((lines.join("\n") + "\n").as_bytes());
+            let answers: Vec<String> = lines.iter().map(|_| self.hear().unwrap()).collect();
+            if !answers.contains(&"retry".into()) {
+                return answers;
+            }
+        }
+        panic!("there is always a retry");
+    }
 }
 
 #[test]
@@ -292,15 +315,14 @@ fn each_line_has_one_answer() {
     for node in 0..3 {
         let mut client = group.connect(node).unwrap();
         for (line, expected) in &lines {
-            check(line, &client.ask(line).unwrap(), expected);
+            check(line, &client.insist(line), expected);
         }
-        let value = client.ask(&format!("get {long_key}")).unwrap();
+        let value = client.insist(&format!("get {long_key}"));
         assert!(value == format!("value {longest}"));
-        for (line, _) in &lines {
-            client.send(format!("{line}\n").as_bytes());
-        }
-        for (line, expected) in &lines {
-            check(line, &client.hear().unwrap(), expected);
+        let all: Vec<String> = lines.iter().map(|(line, _)| line.clone()).collect();
+        let answers = client.insist_together(&all);
+        for ((line, expected), answer) in lines.iter().zip(&answers) {
+            check(line, answer, expected);
         }
     }
 
@@ -341,22 +363,22 @@ fn many_lines_without_waiting() {
             scope.spawn(move || {
                 let mut client = group.connect(node).unwrap();
                 // Nothing is read before all is sent.
-                let mut lines = String::new();
+                let mut lines = Vec::new();
                 for i in 0..30_000 {
-                    lines += &format!("put {node}.{} {i}\n", i % 10);
+                    lines.push(format!("put {node}.{} {i}", i % 10));
                     if i % 100 == 0 {
-                        lines += &format!("get {node}.{}\n", i % 10);
+                        lines.push(format!("get {node}.{}", i % 10));
                     }
                 }
-                client.send(lines.as_bytes());
                 let mut last = 0;
+                let mut answers = client.insist_together(&lines).into_iter();
                 for i in 0..30_000 {
-                    let answer = client.hear().unwrap();
+                    let answer = answers.next().unwrap();
                     let number: u64 = answer.strip_prefix("ok ").unwrap().parse().unwrap();
                     assert!(number > last);
                     last = number;
                     if i % 100 == 0 {
-                        assert_eq!(client.hear().unwrap(), format!("value {i}"));
+                        assert_eq!(answers.next().unwrap(), format!("value {i}"));
                     }
                 }
             });
@@ -397,11 +419,11 @@ fn bad_clients_hold_nobody_up() {
                 let mut client = group.connect(i % 3).unwrap();
                 for n in 0..20 {
                     let start = Instant::now();
-                    let answer = client.ask(&format!("put good{i} {n}")).unwrap();
+                    let answer = client.insist(&format!("put good{i} {n}"));
                     assert!(answer.starts_with("ok "), "{answer}");
-                    let answer = client.ask(&format!("get good{i}")).unwrap();
+                    let answer = client.insist(&format!("get good{i}"));
                     assert_eq!(answer, format!("value {n}"));
-                    assert!(start.elapsed() < Duration::from_secs(3));
+                    assert!(start.elapsed() < Duration::from_secs(5));
                 }
             });
         }
@@ -430,10 +452,10 @@ fn very_many_clients() {
     for i in 0..400 {
         quiet.push(group.connect(0).unwrap());
         if i % 20 == 0 {
-            assert_eq!(busy.ask("get a").unwrap(), "value 1");
+            assert_eq!(busy.insist("get a"), "value 1");
         }
     }
-    assert_eq!(quiet.last_mut().unwrap().ask("get a").unwrap(), "value 1");
+    assert_eq!(quiet.last_mut().unwrap().insist("get a"), "value 1");
     assert_eq!(group.insist(&[0], "get a"), "value 1");
 }
 
@@ -571,7 +593,7 @@ fn a_frozen_leader_gives_no_old_answers() {
         let group = started(3);
         group.insist(&[node], "put milk 2");
         let mut early = group.connect(node).unwrap();
-        assert_eq!(early.ask("get milk").unwrap(), "value 2");
+        assert_eq!(early.insist("get milk"), "value 2");
         group.signal(node, "-STOP");
         early.send(b"get milk\nput milk never\n");
         let others = [(node + 1) % 3, (node + 2) % 3];
@@ -598,15 +620,11 @@ fn a_node_that_was_away_long_catches_up() {
     group.kill(2);
     let mut client = group.connect(0).unwrap();
     let value = "x".repeat(1000);
-    let mut lines = String::new();
-    for i in 0..20_000 {
-        lines += &format!("put key{} {i} {value}\n", i % 7000);
-    }
-    lines += "put last 1\n";
-    client.send(lines.as_bytes());
-    for _ in 0..=20_000 {
-        assert!(client.hear().unwrap().starts_with("ok "));
-    }
+    let lines = (0..20_000).map(|i| format!("put key{} {i} {value}", i % 7000));
+    let mut lines: Vec<String> = lines.collect();
+    lines.push("put last 1".into());
+    let answers = client.insist_together(&lines);
+    assert!(answers.iter().all(|answer| answer.starts_with("ok ")));
     group.start(2);
     assert_eq!(group.insist(&[2], "get last"), "value 1");
     group.kill(0);

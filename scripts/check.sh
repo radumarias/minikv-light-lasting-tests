@@ -15,11 +15,13 @@ all_green() {
 }
 
 cargo clippy --workspace --all-targets -q -- -D warnings
-# The tests with groups of real nodes mostly wait, so they run beside the others, and many at once.
 cargo test --workspace -q --no-run
+# Some of these look at the clock closely, so nothing else runs beside them.
+cargo test --workspace -q --lib --bins --test program
+# The tests with groups of real nodes mostly wait, so many of them run at once, and others beside them.
 cargo test -q --test nodes -- --test-threads=12 &
 running+=($!)
-cargo test --workspace -q --lib --bins --test power --test program --test group --test journal &
+cargo test -q --test power --test group --test journal &
 running+=($!)
 all_green
 if [[ -d fuzz ]]; then

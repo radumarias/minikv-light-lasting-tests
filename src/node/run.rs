@@ -39,7 +39,9 @@ const CONNECT: Duration = Duration::from_secs(1);
 /// A connection between nodes on which nothing moves for so long is dead.
 const DEAD: Duration = Duration::from_secs(3);
 /// So often a node says something, if there is nothing else to say.
-const IDLE: Duration = Duration::from_millis(500);
+const IDLE: Duration = Duration::from_millis(300);
+/// A leader that waits for its disk stays the leader for so long. If it takes longer, the disk may hang.
+const BUSY: Clock = 3000;
 const DOTS: Duration = Duration::from_millis(300);
 /// When another node can't be reached for so long, it is worth a message.
 const WORTH_SAYING: Duration = Duration::from_secs(3);
@@ -127,6 +129,8 @@ struct Net {
     start: Instant,
     /// When something came from each node the last time.
     heard: Vec<AtomicU64>,
+    /// Since when the member is at work, mostly with its disk. 0 if it waits for something to do.
+    busy_since: AtomicU64,
     clients: Mutex<BTreeMap<u64, Arc<Client>>>,
     said: Mutex<HashMap<String, Instant>>,
 }
@@ -221,6 +225,7 @@ pub fn run(dir: &OsStr, nodes: Nodes) -> Result<u8> {
     let net = Arc::new(Net {
         start: Instant::now(),
         heard: nodes.addresses.iter().map(|_| AtomicU64::new(0)).collect(),
+        busy_since: AtomicU64::new(0),
         clients: Mutex::default(),
         said: Mutex::default(),
         nodes,
@@ -257,11 +262,13 @@ fn work(
     let mut asks: HashMap<u64, Sender<Reply>> = HashMap::new();
     let mut next = 0;
     loop {
+        net.busy_since.store(0, Relaxed);
         let mut event = match incoming.recv_timeout(Duration::from_millis(20)) {
             Ok(event) => Some(event),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => unreachable!("we keep a sender ourselves"),
         };
+        net.busy_since.store(net.now(), Relaxed);
         let (mut events, mut bytes) = (0, 0);
         while let Some(this) = event.take() {
             events += 1;
@@ -351,8 +358,8 @@ impl Outbox {
         self.changed.notify_all();
     }
 
-    /// `None` when the way is broken. After a while without a message, an empty one.
-    fn take(&self) -> Option<Vec<u8>> {
+    /// `None` when the way is broken. After a while without a message, `idle` says what to send.
+    fn take(&self, idle: impl Fn() -> Vec<u8>) -> Option<Vec<u8>> {
         let nothing = |w: &mut Waiting| w.messages.is_empty() && !w.broken;
         let waiting = self
             .changed
@@ -364,7 +371,7 @@ impl Outbox {
         let message = waiting.messages.pop_front();
         waiting.last_is_beat &= !waiting.messages.is_empty();
         waiting.bytes -= message.as_ref().map_or(0, Vec::len);
-        Some(message.unwrap_or_else(|| framed(&[])))
+        Some(message.unwrap_or_else(idle))
     }
 }
 
@@ -413,7 +420,7 @@ fn connect(net: &Net, node: usize, outbox: &Outbox, events: &Sender<Event>) {
                 }
                 outbox.set_open(true);
                 let _ = events.send(Event::Link(node, true));
-                send_messages(&stream, outbox);
+                send_messages(net, &stream, outbox);
                 outbox.set_open(false);
                 let _ = events.send(Event::Link(node, false));
                 away_since = Instant::now();
@@ -429,6 +436,8 @@ fn connect(net: &Net, node: usize, outbox: &Outbox, events: &Sender<Event>) {
     }
 }
 
+/// Says that the node is there, but has no time for a message.
+const AT_WORK: &[u8] = b"w";
 const WELCOME: u8 = b'+';
 const OTHER_LIST: u8 = b'l';
 const OTHER_PLACE: u8 = b'p';
@@ -464,7 +473,13 @@ fn open_way(net: &Net, node: usize) -> io::Result<TcpStream> {
 }
 
 /// Until the connection breaks.
-fn send_messages(stream: &TcpStream, outbox: &Outbox) {
+fn send_messages(net: &Net, stream: &TcpStream, outbox: &Outbox) {
+    // The other node only looks whether there is anything in it.
+    let idle = || {
+        let since = net.busy_since.load(Relaxed);
+        let busy = since > 0 && net.now() < since + BUSY;
+        framed(if busy { AT_WORK } else { &[] })
+    };
     thread::scope(|scope| {
         let reader = thread::Builder::new().stack_size(128 << 10);
         let started = reader.spawn_scoped(scope, || {
@@ -475,7 +490,7 @@ fn send_messages(stream: &TcpStream, outbox: &Outbox) {
             let _ = stream.shutdown(Shutdown::Both);
         });
         if started.is_ok() {
-            while let Some(message) = outbox.take() {
+            while let Some(message) = outbox.take(idle) {
                 if (&*stream).write_all(&message).is_err() {
                     break;
                 }
@@ -681,7 +696,7 @@ fn serve_node(net: &Net, mut stream: &TcpStream, events: &Sender<Event>) -> io::
                 let _ = stream.write_all(b".");
             }
         })?;
-        if bytes.is_empty() {
+        if bytes.is_empty() || bytes == AT_WORK {
             continue;
         }
         let message = Message::from_bytes(&bytes, check).filter(|message| message.from == from);
