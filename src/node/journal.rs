@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::error::{Doing, Error, Result};
-use crate::folder::Folder;
+use crate::folder::{DataFile, Folder};
 use crate::format::{self, Change, GroupWriter, LogReader, Name, Place, State};
 use crate::log::Log;
 use crate::store::{self, Kind};
@@ -435,7 +435,6 @@ impl Memory {
 
 /// The file of a node. After an error it must not be used any more.
 pub struct Journal<F: Folder> {
-    folder: F,
     log: Log<F::File>,
     memory: Memory,
     saved_settled: u64,
@@ -516,9 +515,14 @@ impl<F: Folder> Journal<F> {
         if !folder.exists(store::NOTE).doing(OPENING)? {
             store::finish_making(&folder, NOTE_TEXT).doing("making the folder of the node")?;
         }
+        // The others rely on what this node says it has. So what a stopped program left has to be safe
+        // before anybody hears of it.
+        let mut log = Log::new(file, checked);
+        log.settle(&folder)
+            .and_then(|()| log.file.sync())
+            .doing(OPENING)?;
         Ok(Journal {
-            folder,
-            log: Log::new(file, checked),
+            log,
             saved_settled: memory.settled,
             memory,
         })
@@ -526,7 +530,6 @@ impl<F: Folder> Journal<F> {
 
     /// Makes changes, all or none. They are safe when this returns.
     pub fn write(&mut self, update: Update<'_>) -> Result<()> {
-        const WRITING: &str = "writing to the file of the node";
         let memory = &self.memory;
         let (first, entries) = update.entries.unwrap_or((memory.last + 1, &[]));
         let mut runs: Vec<Run> = Vec::new();
@@ -568,7 +571,6 @@ impl<F: Folder> Journal<F> {
         let writes = before.writes + 1 + places.len() as u64;
         group.end(before.groups + 1, writes);
         let after = group.state(before.groups + 1, writes);
-        self.log.settle(&self.folder).doing(WRITING)?;
         self.log.add(&group.bytes, after)?;
 
         self.saved_settled = header.settled;

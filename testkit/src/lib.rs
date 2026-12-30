@@ -2,6 +2,7 @@
 //! clock that can be set, and a simple model of what a store has to answer.
 
 pub mod group;
+pub mod journal;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -272,10 +273,15 @@ impl Sim {
 
     /// Would the data file, or the one that is there after the power failed, miss any bytes?
     pub fn bytes_wait(&self) -> bool {
+        self.bytes_wait_in(store::DATA)
+    }
+
+    /// The same for another file.
+    pub fn bytes_wait_in(&self, name: &str) -> bool {
         let w = self.0.borrow();
         [&w.seen, &w.safe]
             .iter()
-            .filter_map(|names| names.get(store::DATA))
+            .filter_map(|names| names.get(name))
             .any(|&n| !w.nodes[n].waiting.is_empty())
     }
 

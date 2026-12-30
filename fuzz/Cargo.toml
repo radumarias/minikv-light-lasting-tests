@@ -35,3 +35,31 @@ path = "fuzz_targets/made_up_file.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "node_file"
+path = "fuzz_targets/node_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "made_up_node"
+path = "fuzz_targets/made_up_node.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "node_lines"
+path = "fuzz_targets/node_lines.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "node_message"
+path = "fuzz_targets/node_message.rs"
+test = false
+doc = false
+bench = false

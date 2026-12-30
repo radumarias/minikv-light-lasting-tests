@@ -141,6 +141,11 @@ impl Net {
         1 + self.start.elapsed().as_millis() as Clock
     }
 
+    /// The same in microseconds.
+    fn exactly_now(&self) -> u64 {
+        1 + self.start.elapsed().as_micros() as u64
+    }
+
     /// Tells the person, but not the same thing again and again.
     fn say(&self, what: &str) {
         let mut said = lock(&self.said);
@@ -499,7 +504,7 @@ fn accept(net: &Arc<Net>, listener: &TcpListener, events: &Sender<Event>) {
         let client = Arc::new(Client {
             stream,
             unread: Unread::default(),
-            silent_since: AtomicU64::new(net.now()),
+            silent_since: AtomicU64::new(net.exactly_now()),
             is_node: AtomicBool::new(false),
         });
         let number = NEXT.fetch_add(1, Relaxed);
@@ -521,20 +526,21 @@ fn accept(net: &Arc<Net>, listener: &TcpListener, events: &Sender<Event>) {
 
 /// For one more client.
 fn make_room(net: &Net) -> bool {
-    let clients = lock(&net.clients);
-    let clients = clients.values().filter(|c| !c.is_node.load(Relaxed));
-    let clients: Vec<&Arc<Client>> = clients.collect();
-    if clients.len() < MAX_CLIENTS {
+    let mut all = lock(&net.clients);
+    let clients = || all.iter().filter(|(_, c)| !c.is_node.load(Relaxed));
+    if clients().count() < MAX_CLIENTS {
         return true;
     }
-    let since = |client: &&&Arc<Client>| client.silent_since.load(Relaxed);
-    let silent = clients
-        .iter()
-        .filter(|client| since(client) > 0 && client.unread.is_empty());
-    match silent.min_by_key(since) {
-        Some(client) => client.stream.shutdown(Shutdown::Both).is_ok(),
-        None => false,
-    }
+    let silent = clients()
+        .map(|(number, client)| (client.silent_since.load(Relaxed), *number, client))
+        .filter(|(since, _, client)| *since > 0 && client.unread.is_empty());
+    let longest = silent.min_by_key(|(since, ..)| *since);
+    let Some(number) = longest.map(|(_, number, _)| number) else {
+        return false;
+    };
+    let client = all.remove(&number);
+    let _ = client.map(|client| client.stream.shutdown(Shutdown::Both));
+    true
 }
 
 fn serve(net: &Net, client: &Arc<Client>, events: &Sender<Event>) -> io::Result<()> {
@@ -612,7 +618,7 @@ fn serve_client(
                 return Ok(());
             }
         }
-        client.silent_since.store(net.now(), Relaxed);
+        client.silent_since.store(net.exactly_now(), Relaxed);
         let got = match stream.read(&mut buf) {
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             got => got?,
