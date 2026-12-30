@@ -515,14 +515,20 @@ fn a_late_message_of_a_leader_that_lost_its_folder() {
     }
 }
 
-/// Each write to the disk takes long, for the leader or for all nodes.
+/// Each write to the disk takes long, for the leader or for all nodes. If the leader's disk is too slow, it
+/// gives its place to another node. That costs a `retry` for some.
 #[test]
 fn a_slow_disk_makes_no_retry() {
     for (all, disk_time, clients) in [
         (false, 900, 4),
-        (false, 1100, 4),
         (false, 700, 20),
         (false, 1300, 20),
+        (false, 1600, 6),
+        (false, 1700, 20),
+        (false, 1900, 6),
+        (false, 2200, 12),
+        (false, 2600, 6),
+        (false, 4000, 6),
         (true, 300, 6),
         (true, 700, 6),
         (true, 700, 30),
@@ -540,12 +546,19 @@ fn a_slow_disk_makes_no_retry() {
         };
         let start = group.history.all.len();
         let longest = group.longest_wait(clients, 60_000, line);
-        // Some lines wait for seven writes, one after the other, if all disks are slow.
-        let limit = 2 * disk_time * if all { 7 } else { 3 };
-        assert!(longest < limit, "{all} {disk_time} {clients}: {longest}");
-        for asked in &group.history.all[start..] {
-            let heard = asked.heard.as_ref().map(|(_, reply)| reply);
-            assert!(matches!(heard, Some(Reply::Answers(_)) | None), "{asked:?}");
+        // Some lines wait for five writes, one after the other, if all disks are slow.
+        let limit = 2 * disk_time * if all { 5 } else { 3 };
+        let case = format!("{all} {disk_time} {clients}: {longest}");
+        assert!(longest < limit.min(10_000), "{case}");
+        let asked = &group.history.all[start..];
+        if disk_time < 1500 {
+            for asked in asked {
+                let heard = asked.heard.as_ref().map(|(_, reply)| reply);
+                assert!(matches!(heard, Some(Reply::Answers(_)) | None), "{asked:?}");
+            }
+        } else {
+            // Then the group is as quick as without this node.
+            assert!(asked.len() > 1000, "{case}, {} lines", asked.len());
         }
         for node in 0..3 {
             group.set_disk_time(node, 0);
@@ -564,14 +577,62 @@ fn a_hanging_disk_costs_only_one_retry() {
         group.run(300);
         group.set_disk_time(leader, 10_000);
         group.ask(leader, put("milk", "1"));
-        group.run(4500);
+        group.run(100);
+        // The leader hears of this one only when its disk goes on.
+        let late = group.ask(leader, put("milk", "2"));
+        group.run_until(|group| group.heard(late).is_some());
         let start = group.now;
-        group.insist(&[(leader + 1) % 3], put("milk", "2"));
+        group.insist(&[(leader + 1) % 3], put("milk", "3"));
         assert!(group.now < start + 3000, "{}", group.now - start);
         group.set_disk_time(leader, 0);
-        group.run(6000);
+        group.run(20_000);
+        assert_eq!(group.insist(&[leader], get("milk")), value("3"));
         group.check();
     }
+}
+
+/// A big line that was passed on waits at the leader for its turn, for so long that the client got `retry`
+/// and has sent a small one, which goes first. The big one must not come behind it.
+#[test]
+fn a_big_line_that_waits_does_not_come_late() {
+    let mut late = 0;
+    for seed in 0..40 {
+        let mut group = Group::new(3, seed);
+        group.limits = Some(Limits {
+            append: 1000,
+            unsettled: 1000,
+            big: 100,
+            forward: 5000,
+        });
+        group.start_all();
+        group.insist(&[0], put("milk", "1"));
+        group.run(500);
+        let leader = group.leader().unwrap();
+        let other = (leader + 1) % 3;
+        (0..3).for_each(|n| group.set_disk_time(n, 700));
+        // Each of them is as much as the list takes at once.
+        for i in 0..4 {
+            for node in [leader, other] {
+                group.ask(node, put(&format!("k{i}"), &"x".repeat(1200)));
+            }
+        }
+        let old = group.ask(other, put("milk", &"old".repeat(400)));
+        group.run(300);
+        group.set_way(other, leader, false);
+        group.run_until(|group| group.heard(old).is_some());
+        if group.leader() != Some(leader) || matches!(group.heard(old), Some(Reply::Answers(_))) {
+            continue;
+        }
+        group.insist(&[leader, 3 - leader - other], put("milk", "new"));
+        group.all_ways();
+        (0..3).for_each(|n| group.set_disk_time(n, 0));
+        group.run(12000);
+        let now = group.insist(&[leader], get("milk"));
+        if now != value("new") {
+            late += 1;
+        }
+    }
+    assert_eq!(late, 0);
 }
 
 /// 50 clients with big values, and a network that carries 12 MB each second from every node. To be quick,

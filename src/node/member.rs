@@ -25,6 +25,12 @@
 //! the rest in turns, small lines first. New entries go to the others before the leader writes them to its
 //! own disk, so both happen at the same time. More than half of the nodes can be without the leader.
 //!
+//! # When a disk is slow
+//!
+//! A follower writes what the leader sent at the end of a round, after everything else it has to say. A
+//! leader whose disk needs very long for a round tells another node to take over, as soon as that one has
+//! everything. A line that came in meanwhile at the slow node gets `retry`, because the others are quicker.
+//!
 //! # No write comes late
 //!
 //! A write that got `retry` may happen, but not after a later one: otherwise an old value could come back
@@ -78,6 +84,13 @@ const STANDSTILL: Clock = 3000;
 pub const LONGEST: Clock = 30_000;
 /// If entries that were sent to another node got no answer for so long, they are lost.
 const LOST: Clock = 5000;
+/// A leader whose disk takes so long for one round gives its place to another node that was quicker. What
+/// the others pass on would be too old when it looks at it, so this has to be less than `FORWARD`.
+const SLOW: Clock = 3000;
+/// And then it doesn't want it back for a while.
+const AWAY: Clock = 5000;
+/// A new leader is there for so long: then there is no answer any more from the one before.
+const SETTLED_IN: Clock = 500;
 const HELLO: Clock = 300;
 /// A new node waits so long for an answer of all the others, once it has enough of them.
 const ALL: Clock = 4000;
@@ -141,6 +154,7 @@ impl Ask {
 struct Forwarded {
     ask: Ask,
     sent: Clock,
+    term: u64,
     to: usize,
     /// There may be no answer any more: the leader is another one, or the way was broken.
     gone: bool,
@@ -152,6 +166,17 @@ struct Welcomed {
     group: u64,
     term: u64,
     last: Pos,
+}
+
+/// From the leader, for our list.
+struct Append {
+    from: usize,
+    term: u64,
+    beat: u64,
+    before: Pos,
+    settled: u64,
+    /// `None` if something is missing that this node should have itself.
+    entries: Option<Vec<Entry>>,
 }
 
 enum Role {
@@ -222,6 +247,8 @@ pub struct Member<F: Folder> {
     role: Role,
     leader: Option<usize>,
     leader_heard: Clock,
+    /// Since when it is the leader, as far as this node knows.
+    leader_since: Clock,
     /// The connection didn't break since the leader said the last time that it is the leader. So whatever
     /// comes on it is from the same program.
     leader_is_same: bool,
@@ -229,6 +256,10 @@ pub struct Member<F: Folder> {
     leader_clock: Option<(Clock, Clock)>,
     /// Our list is like the leader's up to here.
     same: u64,
+    /// What it sent and what isn't written yet.
+    appends: Vec<Append>,
+    /// The last round took so long.
+    pause: Clock,
     /// When this node loses its patience.
     patience: Clock,
     ticked: Clock,
@@ -310,9 +341,12 @@ impl<F: Folder> Member<F> {
             role: Role::Follower,
             leader: None,
             leader_heard: 0,
+            leader_since: 0,
             leader_is_same: false,
             leader_clock: None,
             same: 0,
+            appends: Vec::new(),
+            pause: 0,
             patience: 0,
             ticked: now,
             saved: now,
@@ -568,6 +602,12 @@ impl<F: Folder> Member<F> {
         }
         match body {
             Body::Hello | Body::Welcome { .. } => {}
+            Body::Lead { term } => {
+                if term == self.term() && self.leader == Some(from) {
+                    self.stop_following();
+                    self.stand(now, false)?;
+                }
+            }
             Body::AskVote { trial, term, last } => self.vote(now, from, trial, term, last)?,
             Body::Vote { trial, term, yes } => {
                 if term > self.term() && !yes {
@@ -592,26 +632,19 @@ impl<F: Folder> Member<F> {
                 settled,
                 entries,
             } => {
-                let mut whole = false;
-                let (yes, index) = if !self.obey(now, from, term)? {
-                    (false, 0)
-                } else if let Some(entries) = self.find_mine(from, entries) {
-                    self.append(before, settled, &entries)?
-                } else {
-                    whole = true;
-                    (false, before.index)
-                };
-                let term = self.term();
-                self.send(
-                    from,
-                    Body::Appended {
+                if self.obey(now, from, term)? {
+                    let entries = self.find_mine(from, entries);
+                    self.appends.push(Append {
+                        from,
                         term,
                         beat,
-                        yes,
-                        whole,
-                        index,
-                    },
-                );
+                        before,
+                        settled,
+                        entries,
+                    });
+                } else {
+                    self.appended(from, beat, false, false, 0);
+                }
             }
             Body::Beat {
                 term,
@@ -691,7 +724,9 @@ impl<F: Folder> Member<F> {
                         Reply::SettledAt(index) => {
                             // As far as our list is like the leader's, that holds for ours too.
                             self.journal.settle(index.min(self.same));
-                            ask.until = now + STANDSTILL;
+                            // With a disk that needs very long, another node is the better one to ask.
+                            let is_slow = self.pause >= SLOW;
+                            ask.until = now + if is_slow { 0 } else { STANDSTILL };
                             self.reads.push((index, ask));
                         }
                         reply => self.answer(ask.asker, reply),
@@ -805,6 +840,7 @@ impl<F: Folder> Member<F> {
         }
         if term > self.term() || self.leader != Some(from) {
             self.follow(term, Some(from))?;
+            self.leader_since = now;
         }
         self.leader_heard = now;
         self.leader_is_same = true;
@@ -824,6 +860,37 @@ impl<F: Folder> Member<F> {
             }
         });
         entries.collect()
+    }
+
+    fn appended(&mut self, to: usize, beat: u64, yes: bool, whole: bool, index: u64) {
+        let term = self.term();
+        self.send(
+            to,
+            Body::Appended {
+                term,
+                beat,
+                yes,
+                whole,
+                index,
+            },
+        );
+    }
+
+    /// Writes what the leader has sent, unless there is a later term meanwhile.
+    fn append_all(&mut self) -> Result<()> {
+        for append in std::mem::take(&mut self.appends) {
+            let Append { from, beat, .. } = append;
+            let is_ours = append.term == self.term() && self.leader == Some(from);
+            match append.entries {
+                _ if !is_ours => self.appended(from, beat, false, false, 0),
+                None => self.appended(from, beat, false, true, append.before.index),
+                Some(entries) => {
+                    let (yes, index) = self.append(append.before, append.settled, &entries)?;
+                    self.appended(from, beat, yes, false, index);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Makes our list like the leader's. Says up to where it is, or where to try again.
@@ -861,6 +928,7 @@ impl<F: Folder> Member<F> {
     pub fn tick(&mut self, now: Clock) -> Result<()> {
         let pause = now - self.ticked;
         self.ticked = now;
+        self.pause = pause;
         if pause > PATIENCE / 2 {
             // This program was held up itself. What the others said meanwhile may still be on its way.
             self.leader_heard = (self.leader_heard + pause).min(now);
@@ -875,6 +943,9 @@ impl<F: Folder> Member<F> {
         // Whatever can be answered is answered before anything is too late.
         self.settle(now);
         self.read()?;
+        if pause >= SLOW {
+            self.hand_over(now);
+        }
 
         if !self.who.sure {
             self.make_sure(now)?;
@@ -921,7 +992,14 @@ impl<F: Folder> Member<F> {
 
         for (number, mut forwarded) in std::mem::take(&mut self.forwarded) {
             let is_get = forwarded.ask.ops[0].is_get();
-            let late = if forwarded.gone {
+            // More than half of the nodes have promised a later term to the new leader. So whatever the old
+            // one still takes can't be settled behind something that is asked now.
+            let is_past = forwarded.term < self.term()
+                && self.leader.is_some()
+                && now >= self.leader_since + SETTLED_IN;
+            let late = if is_past {
+                0
+            } else if forwarded.gone {
                 FORWARD_IS_OVER
             } else {
                 LONGEST
@@ -952,6 +1030,27 @@ impl<F: Folder> Member<F> {
         }
         self.watch(now);
         Ok(())
+    }
+
+    /// This leader was held up for long, most likely by its disk. If another node has everything already, it
+    /// is quicker and should lead. If all are as slow, nobody has.
+    fn hand_over(&mut self, now: Clock) {
+        let last = self.journal.last().index;
+        let Role::Leader(lead) = &self.role else {
+            return;
+        };
+        let ready = |node: &usize| {
+            lead.others[*node].same == last && self.links[*node] && self.seen[*node].1
+        };
+        let Some(to) = self.others().find(ready) else {
+            return;
+        };
+        if self.journal.settled() == last {
+            let term = self.term();
+            self.stop_following();
+            self.patience = now + AWAY;
+            self.send(to, Body::Lead { term });
+        }
     }
 
     /// Tells the person when nothing works for a while, and when it works again.
@@ -1081,6 +1180,7 @@ impl<F: Folder> Member<F> {
         let start = self.journal.last().index + 1;
         self.write(None, Some((start, &[entry])))?;
         self.leader = Some(self.me);
+        self.leader_since = now;
         self.role = Role::Leader(Lead {
             start,
             beat: 0,
@@ -1147,7 +1247,7 @@ impl<F: Folder> Member<F> {
         Ok(())
     }
 
-    /// The second half of a round.
+    /// The second half of a round: what has to be on the disk.
     pub fn save(&mut self, now: Clock) -> Result<()> {
         if let Role::Leader(lead) = &mut self.role {
             let entries = std::mem::take(&mut lead.unsaved);
@@ -1156,6 +1256,7 @@ impl<F: Folder> Member<F> {
                 self.write(None, Some((first, &entries)))?;
             }
         }
+        self.append_all()?;
         self.settle(now);
         // A group of one node has nobody to wait for.
         self.read()?;
@@ -1166,8 +1267,10 @@ impl<F: Folder> Member<F> {
     fn pass_on(&mut self, now: Clock) {
         let forwarded = self.forwarded.values().map(|f| f.ask.bytes());
         let mut big: usize = forwarded.filter(|bytes| *bytes > self.limits.big).sum();
+        // What came in while the disk needed very long has waited enough. Another node is quicker.
+        let is_slow = self.pause >= SLOW && !self.is_leader();
         for ask in std::mem::take(&mut self.held) {
-            if now >= ask.until || now >= ask.since.max(self.had_leader) + HOLD {
+            if is_slow || now >= ask.until || now >= ask.since.max(self.had_leader) + HOLD {
                 self.answer(ask.asker, Reply::Refused);
                 continue;
             }
@@ -1203,6 +1306,7 @@ impl<F: Folder> Member<F> {
             let forwarded = Forwarded {
                 ask,
                 sent,
+                term,
                 to,
                 gone,
             };

@@ -22,6 +22,7 @@ enum Say {
     Beaten(u8, u8, u8),
     Forward(u8, u8, u16, Vec<u8>),
     Done(u8, Option<bool>, u8),
+    Lead(u8),
     /// A client of this node.
     Ask(Vec<u8>),
     Wait(u16),
@@ -133,6 +134,7 @@ fuzz_target!(|data: (&[u8], Vec<(bool, [u8; 3], u8, bool, u8, Say)>)| {
                     Some(true) => Reply::Answers(vec![Answer::Missing; answers as usize]),
                 },
             },
+            Say::Lead(term) => Body::Lead { term: term as u64 },
             Say::Ask(kinds) => {
                 let gets = kinds.first().is_some_and(|kind| kind % 2 == 1);
                 let mut ops = ops(kinds);

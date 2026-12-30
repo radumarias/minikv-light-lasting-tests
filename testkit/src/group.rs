@@ -31,6 +31,16 @@ struct Node {
     way_free: u64,
 }
 
+/// The same as in the real program: one write takes so long.
+const HANGS: u64 = 4000;
+const HANGS_FOR_SURE: u64 = 4500;
+
+impl Node {
+    fn hangs(&self) -> bool {
+        2 * self.disk_time >= HANGS
+    }
+}
+
 struct Letter {
     /// Until `at`, parts of it arrive.
     from_time: u64,
@@ -438,6 +448,9 @@ impl Group {
             .iter()
             .filter(|l| l.to == node && l.to_start == starts);
         if now < self.nodes[node].busy.1 {
+            if now >= self.nodes[node].busy.0 + HANGS_FOR_SURE && self.nodes[node].hangs() {
+                self.no_answer(node);
+            }
             // They wait until it has time.
             let at = self.nodes[node].busy.1;
             self.letters.extend(mine.map(|l| Letter {
@@ -459,9 +472,14 @@ impl Group {
             .filter(|l| l.to == node && l.to_start == starts);
         heard.extend(coming.filter(|l| l.from_time <= now).map(|l| l.from));
         let syncs = self.nodes[node].disk.syncs();
+        let hung = self.nodes[node].busy.1 > 0 && self.nodes[node].hangs();
+        self.nodes[node].busy = (0, 0);
         let Some(member) = &mut self.nodes[node].member else {
             return;
         };
+        if hung {
+            member.too_late_for(clock);
+        }
         let mut done = Ok(());
         for letter in mine {
             let (start, bytes) = letter.bytes.split_first_chunk::<FRAME>().unwrap();
@@ -490,10 +508,18 @@ impl Group {
         self.say(node, syncs, out);
         let this = &mut self.nodes[node];
         let busy = (this.disk.syncs() - syncs) as u64 * this.disk_time;
-        this.busy = (now, now + busy);
+        this.busy = if busy > 0 { (now, now + busy) } else { (0, 0) };
         match done {
             Ok(()) => self.check_settled(node),
             Err(e) => self.died(node, e),
+        }
+    }
+
+    /// The real program gives this answer to its clients when the disk hangs.
+    fn no_answer(&mut self, node: usize) {
+        for (_, place) in self.waiting.extract_if(.., |(n, ..), _| *n == node) {
+            self.history.moment += 1;
+            self.history.all[place].heard = Some((self.history.moment, Reply::Unknown));
         }
     }
 
@@ -527,7 +553,10 @@ impl Group {
                 Out::Say(what) => self.nodes[from].said.push(what),
                 Out::Answer(number, reply) => {
                     let key = (from, self.nodes[from].starts, number);
-                    let place = self.waiting.remove(&key).expect("answered once");
+                    let Some(place) = self.waiting.remove(&key) else {
+                        assert!(self.history.all[number as usize].heard.is_some());
+                        continue;
+                    };
                     self.history.moment += 1;
                     let asked = &mut self.history.all[place];
                     if let Reply::Answers(answers) = &reply {

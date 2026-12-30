@@ -65,6 +65,10 @@ pub enum Body {
         settled: u64,
         clock: u64,
     },
+    /// I don't want to be the leader any more. You have everything, so ask for votes at once.
+    Lead {
+        term: u64,
+    },
     /// As far as I know, my list is like yours up to `index`.
     Beaten {
         term: u64,
@@ -381,6 +385,10 @@ impl Message {
                 add_u64s(out, &[*number]);
                 reply.add_to(out);
             }
+            Body::Lead { term } => {
+                out.push(10);
+                add_u64s(out, &[*term]);
+            }
         }
         let len = (to.len() - FRAME) as u32;
         let check = crc::update(crc::START, &to[FRAME..]);
@@ -448,6 +456,9 @@ impl Message {
             9 => Body::Done {
                 number: from.u64()?,
                 reply: Reply::take(&mut from)?,
+            },
+            10 => Body::Lead {
+                term: from.number()?,
             },
             _ => return None,
         };
