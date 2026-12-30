@@ -701,11 +701,13 @@ fn a_hundred_thousand_keys() {
 
 /// Runs `ask` until it says something else than `first`, and gives that and when it happened.
 fn wait_for_change<T: PartialEq>(first: &T, ask: impl Fn() -> T) -> (T, Instant) {
+    let start = Instant::now();
     loop {
         let now = ask();
         if now != *first {
             return (now, Instant::now());
         }
+        assert!(start.elapsed() < Duration::from_secs(20), "nothing changes");
         thread::sleep(Duration::from_millis(20));
     }
 }

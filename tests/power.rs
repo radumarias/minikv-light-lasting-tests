@@ -224,7 +224,8 @@ fn every_moment_to_stop() {
     // Counted once without a stop, then stopped at each step and in each part of a slot.
     let acts = [
         write("a", "1"),
-        write("b", "2"),
+        Act::Write(vec![("b".into(), To::PutFor("2".into(), 1))]),
+        Act::Clock(1000),
         Act::Compact,
         write("a", "3"),
     ];
