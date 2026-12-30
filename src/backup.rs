@@ -9,7 +9,7 @@
 //! change any more. See [`Listing`].
 
 use std::ffi::OsStr;
-use std::fs::{self, DirBuilder, File, Metadata, Permissions};
+use std::fs::{self, DirBuilder, File, Permissions};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{fchown, DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -119,7 +119,8 @@ impl Place {
         for (old, new, owner) in [(from_data.metadata()?, data, 0o600), (from, folder, 0o700)] {
             let (uid, gid) = (Some(old.uid()), Some(old.gid()));
             let _ = fchown(new, uid, gid).or_else(|_| fchown(new, None, gid));
-            let mode = rights(&old, new.metadata()?.gid(), reach) | owner;
+            let same_group = new.metadata()?.gid() == old.gid();
+            let mode = rights(old.mode(), same_group, reach) | owner;
             new.set_permissions(Permissions::from_mode(mode))?;
         }
         Ok(())
@@ -151,16 +152,16 @@ fn who_gets_to(folder: &Path, group: u32) -> io::Result<(bool, bool)> {
     Ok((group_can, others_can))
 }
 
-/// The rights of `old` for something with the group `gid`, without those that would let more people in.
-fn rights(old: &Metadata, gid: u32, (group_can, others_can): (bool, bool)) -> u32 {
-    let mut mode = old.mode() & 0o777;
+/// These rights without those that would let more people in.
+fn rights(mode: u32, same_group: bool, (group_can, others_can): (bool, bool)) -> u32 {
+    let mut mode = mode & 0o777;
     if !group_can {
         mode &= !0o070;
     }
     if !others_can {
         mode &= !0o007;
     }
-    if gid != old.gid() {
+    if !same_group {
         // The old group are others now. They get no more than they had.
         mode &= 0o700 | (mode >> 3 & 0o007);
     }
@@ -173,4 +174,26 @@ fn discard(unfinished: &Path) {
         let _ = fs::remove_file(unfinished.join(name));
     }
     let _ = fs::remove_dir(unfinished);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rights;
+
+    #[test]
+    fn nobody_gets_more() {
+        let all = (true, true);
+        assert_eq!(rights(0o100664, true, all), 0o664);
+        // Another group is there now: nobody in it had the rights of the old one, and the old one gets no
+        // more than it had.
+        assert_eq!(rights(0o664, false, all), 0o604);
+        assert_eq!(rights(0o660, false, all), 0o600);
+        assert_eq!(rights(0o604, false, all), 0o600);
+        assert_eq!(rights(0o755, false, all), 0o705);
+        // Not all of them got to the store.
+        assert_eq!(rights(0o755, true, (true, false)), 0o750);
+        assert_eq!(rights(0o755, true, (false, true)), 0o705);
+        assert_eq!(rights(0o755, true, (false, false)), 0o700);
+        assert_eq!(rights(0o755, false, (false, true)), 0o700);
+    }
 }

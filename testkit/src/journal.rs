@@ -193,7 +193,7 @@ pub fn run(sim: &Sim, acts: &[JournalAct], seed: u64) -> Kept {
                         term,
                         what: match value {
                             Some(value) => {
-                                let until = (value.len() % 3 == 0).then_some(*key as u64);
+                                let until = (value.len() % 3 == 0).then_some(1 + *key as u64);
                                 What::Put(vec![key % 4], value.clone(), until)
                             }
                             None => What::Del(vec![key % 4]),

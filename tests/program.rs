@@ -1025,6 +1025,39 @@ fn a_backup_holds_nobody_up() {
     assert_eq!(shop.say("get key20"), ok("20\n"));
 }
 
+/// Somebody makes something under the name while the copy is written.
+#[test]
+fn a_backup_replaces_nothing_at_the_last_moment() {
+    use minikv::{backup::Place, folder::RealFolder, store};
+    let (shop, copy) = shop_and_copy();
+    shop.say("put a 1");
+    let folder = RealFolder::open(shop.dir.as_os_str()).unwrap().unwrap();
+    let list = store::list(&folder).unwrap().unwrap();
+    let place = || Place::find(shop.dir.as_os_str(), copy.dir.as_os_str()).unwrap();
+    let only_one = || {
+        let all = fs::read_dir(copy.dir.parent().unwrap()).unwrap();
+        assert_eq!(all.count(), 1);
+    };
+
+    let first = place();
+    fs::create_dir(&copy.dir).unwrap();
+    assert!(first.fill(&list).is_err());
+    assert!(names(&copy).is_empty());
+    only_one();
+    fs::remove_dir(&copy.dir).unwrap();
+
+    let first = place();
+    fs::write(&copy.dir, "mine").unwrap();
+    assert!(first.fill(&list).is_err());
+    assert_eq!(fs::read(&copy.dir).unwrap(), b"mine");
+    only_one();
+    fs::remove_file(&copy.dir).unwrap();
+
+    place().fill(&list).unwrap();
+    assert_eq!(copy.say("get a"), ok("1\n"));
+    only_one();
+}
+
 /// Only one of two can have the name.
 #[test]
 fn two_backups_to_one_place() {
