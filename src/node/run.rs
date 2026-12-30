@@ -105,7 +105,8 @@ impl Nodes {
 }
 
 enum Event {
-    Message(Message),
+    /// And when it came.
+    Message(Message, Clock),
     Ask {
         ops: Vec<Op>,
         since: Clock,
@@ -128,10 +129,13 @@ impl Event {
     fn bytes(&self) -> usize {
         let ops = match self {
             Event::Ask { ops, .. } => ops,
-            Event::Message(Message {
-                body: Body::Forward { ops, .. },
-                ..
-            }) => ops,
+            Event::Message(
+                Message {
+                    body: Body::Forward { ops, .. },
+                    ..
+                },
+                _,
+            ) => ops,
             _ => return 0,
         };
         ops.iter().map(Op::bytes).sum()
@@ -328,7 +332,7 @@ impl Work<'_> {
 
     fn take(&mut self, member: &mut Member<RealFolder>, event: Event) -> Result<()> {
         match event {
-            Event::Message(message) => member.message(self.net.now(), message)?,
+            Event::Message(message, came) => member.message(self.net.now(), came, message)?,
             Event::Link(node, way, works) => {
                 let ways = &mut self.ways[node];
                 ways[way as usize] = works;
@@ -784,7 +788,7 @@ fn take_messages(
         }
         let message = Message::from_bytes(&bytes, check).filter(|message| message.from == from);
         let message = message.ok_or(ErrorKind::InvalidData)?;
-        if events.send(Event::Message(message)).is_err() {
+        if events.send(Event::Message(message, net.now())).is_err() {
             return Ok(());
         }
     }

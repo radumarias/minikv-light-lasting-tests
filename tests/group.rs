@@ -1,10 +1,11 @@
 //! A group of nodes in memory. Time, the network and the disks are simulated, so every kind of trouble
 //! can come at every moment.
 
+use minikv::node::journal::{Entry, Pos, What};
 use minikv::node::member::{Limits, Member};
-use minikv::node::message::{Answer, Op, Reply};
+use minikv::node::message::{Answer, Body, Message, Op, Reply, Sent};
 use minikv_testkit::group::{Group, GroupAct};
-use minikv_testkit::Trouble;
+use minikv_testkit::{Sim, Trouble};
 use proptest::prelude::*;
 
 fn act() -> impl Strategy<Value = GroupAct> {
@@ -31,6 +32,8 @@ fn act() -> impl Strategy<Value = GroupAct> {
         3 => (node.clone(), 0..12usize, trouble, any::<usize>(), any::<bool>()).prop_map(
             |(node, after, what, part, power)| GroupAct::Trouble { node, after, what, part, power }
         ),
+        2 => (node.clone(), prop_oneof![Just(0u16), Just(300), Just(1000), Just(1900), Just(3000)])
+            .prop_map(|(node, time)| GroupAct::Disk { node, time }),
         1 => node.prop_map(GroupAct::Lose),
     ]
 }
@@ -518,7 +521,7 @@ fn a_late_message_of_a_leader_that_lost_its_folder() {
 /// Each write to the disk takes long, for the leader or for all nodes. If the leader's disk is too slow, it
 /// gives its place to another node. That costs a `retry` for some.
 #[test]
-fn a_slow_disk_makes_no_retry() {
+fn a_slow_disk() {
     for (all, disk_time, clients) in [
         (false, 900, 4),
         (false, 700, 20),
@@ -546,8 +549,8 @@ fn a_slow_disk_makes_no_retry() {
         };
         let start = group.history.all.len();
         let longest = group.longest_wait(clients, 60_000, line);
-        // Some lines wait for five writes, one after the other, if all disks are slow.
-        let limit = 2 * disk_time * if all { 5 } else { 3 };
+        // Some lines wait for seven writes, one after the other, if all disks are slow.
+        let limit = 2 * disk_time * if all { 7 } else { 5 };
         let case = format!("{all} {disk_time} {clients}: {longest}");
         assert!(longest < limit.min(10_000), "{case}");
         let asked = &group.history.all[start..];
@@ -564,6 +567,178 @@ fn a_slow_disk_makes_no_retry() {
             group.set_disk_time(node, 0);
         }
         group.check();
+    }
+}
+
+/// Two of three nodes are left, and one of them has a slow disk. Both are needed for everything.
+#[test]
+fn a_slow_disk_with_one_node_off() {
+    for disk_time in [500, 900, 1300, 1500, 1700, 1900] {
+        for (leader_dies, clients) in [(true, 2), (true, 6), (false, 2), (false, 6)] {
+            for seed in 0..6 {
+                let mut group = working(3, seed);
+                let leader = group.leader().unwrap();
+                let (off, slow) = match leader_dies {
+                    true => (leader, (leader + 1) % 3),
+                    false => ((leader + 1) % 3, leader),
+                };
+                group.set_disk_time(slow, disk_time);
+                group.stop(off, false);
+                let line = |k: usize, n: usize| match k % 2 {
+                    0 => Op::Put(format!("k{k}").into(), format!("{k}.{n}").into()),
+                    _ => Op::Get(b"milk".into()),
+                };
+                let longest = group.longest_wait(clients, 40_000, line);
+                // One round at the disk after the other. A new leader needs one more, for the vote.
+                let limit = match leader_dies {
+                    true => 2500 + 6 * disk_time,
+                    false => 500 + 4 * disk_time,
+                };
+                let case = format!("{disk_time} {leader_dies} {clients} {seed}: {longest}");
+                assert!(longest < limit, "{case}");
+                group.set_disk_time(slow, 0);
+                group.check();
+            }
+        }
+    }
+}
+
+/// Node 0 of three without the others. The test says what they say.
+struct Single {
+    member: Member<Sim>,
+    now: u64,
+}
+
+impl Single {
+    fn new() -> Single {
+        let member = Member::open(Sim::default(), 0, "a:1,b:1,c:1", 1, 1).unwrap();
+        let mut single = Single { member, now: 1 };
+        for from in [1, 2] {
+            let (term, last) = (0, Pos::default());
+            single.hear(from, 1, Body::Welcome { term, last });
+        }
+        single.round();
+        assert!(single.member.is_sure());
+        single
+    }
+
+    /// It came at `came`, and there is time for it now.
+    fn hear(&mut self, from: usize, came: u64, body: Body) {
+        let message = Message {
+            from,
+            known: vec![self.member.journal().who().id, 11, 12],
+            id: 10 + from as u64,
+            sure: true,
+            group: 0,
+            body,
+        };
+        self.member.message(self.now, came, message).unwrap();
+    }
+
+    fn round(&mut self) {
+        self.member.tick(self.now).unwrap();
+        self.member.round(self.now).unwrap();
+        self.member.save(self.now).unwrap();
+    }
+
+    fn leader() -> Single {
+        let mut single = Single::new();
+        // It loses its patience.
+        while single.now < 4000 {
+            single.now += 100;
+            single.round();
+        }
+        for trial in [true, false] {
+            let (term, yes) = (1, true);
+            single.hear(1, 4000, Body::Vote { trial, term, yes });
+        }
+        single.round();
+        assert!(single.member.is_leader());
+        single
+    }
+
+    fn forward(&mut self, number: u64, until: u64, came: u64, op: Op) {
+        let (term, ops) = (1, vec![op]);
+        let body = Body::Forward {
+            term,
+            number,
+            until,
+            ops,
+        };
+        self.hear(1, came, body);
+    }
+
+    /// The keys of the writes in its list.
+    fn keys(&self) -> Vec<Vec<u8>> {
+        let entries = self.member.journal().entries(1, usize::MAX).unwrap();
+        let key = |entry: Entry| match entry.what {
+            What::Start(_) => None,
+            What::Put(key, _) | What::Del(key) => Some(key),
+        };
+        entries.into_iter().filter_map(key).collect()
+    }
+}
+
+/// In the same round, the old leader sends entries and there is a new one. What the old one sent says
+/// nothing about the list of the new one.
+#[test]
+fn entries_of_the_leader_before() {
+    let mut node = Single::new();
+    let entry = |term, what| Sent::New(Entry { term, what });
+    let append = Body::Append {
+        term: 1,
+        beat: 1,
+        before: Pos::default(),
+        settled: 0,
+        entries: vec![
+            entry(1, What::Start(11)),
+            entry(1, What::Put(b"milk".to_vec(), b"wrong".to_vec())),
+        ],
+    };
+    node.hear(1, 1, append);
+    let beat = |beat| Body::Beat {
+        term: 2,
+        beat,
+        settled: 2,
+        clock: 1,
+    };
+    node.hear(2, 1, beat(1));
+    node.round();
+    node.hear(2, 1, beat(2));
+    assert_eq!(node.member.journal().settled(), 0);
+}
+
+/// Lines that came in time while the leader was busy are done, though it is late now. Whoever sent them may
+/// have got `retry` meanwhile and have asked again, so what came later stays behind them, big or small.
+#[test]
+fn lines_that_came_while_the_leader_was_busy() {
+    let big = |key: &str| Op::Put(key.into(), vec![b'x'; 100_000]);
+    let small = |key: &str| Op::Put(key.into(), b"1".to_vec());
+    let mut node = Single::leader();
+    node.now = 9000;
+    node.forward(1, 6000, 5000, big("a"));
+    node.forward(2, 6000, 5900, small("b"));
+    // Too late when it came.
+    node.forward(3, 6000, 6001, small("late"));
+    node.forward(4, 9500, 8000, small("c"));
+    node.round();
+    assert_eq!(node.keys(), [b"a", b"b", b"c"]);
+}
+
+/// If something newer was there before it, it was held up on its way, and nobody knows for how long.
+#[test]
+fn a_line_that_was_overtaken() {
+    let line = |key: &str| Op::Put(key.into(), b"1".to_vec());
+    for by_a_client in [false, true] {
+        let mut node = Single::leader();
+        node.now = 9000;
+        match by_a_client {
+            true => node.member.ask(1, vec![line("new")], 8000),
+            false => node.forward(1, 9500, 8000, line("new")),
+        }
+        node.forward(2, 6000, 5000, line("old"));
+        node.round();
+        assert_eq!(node.keys(), [b"new"]);
     }
 }
 

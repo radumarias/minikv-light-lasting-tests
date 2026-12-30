@@ -27,16 +27,19 @@
 //!
 //! # When a disk is slow
 //!
-//! A follower writes what the leader sent at the end of a round, after everything else it has to say. A
-//! leader whose disk needs very long for a round tells another node to take over, as soon as that one has
-//! everything. A line that came in meanwhile at the slow node gets `retry`, because the others are quicker.
+//! A follower writes what the leader sent at the end of a round, after everything else it has to say. If the
+//! leader's disk needs very long for a round, and more than half of the nodes are quicker without it, it
+//! tells one of them to take over. A line that came in meanwhile at the slow node gets `retry`, because the
+//! others are quicker. If the slow node is needed, everything waits for it: a candidate too, as long as the
+//! node says that it is at work.
 //!
 //! # No write comes late
 //!
 //! A write that got `retry` may happen, but not after a later one: otherwise an old value could come back
 //! long after the script asked again. In the leader's list it has its place already. On the way to the
-//! leader it is only good for this term, and for a short time by the leader's clock. The `retry` comes
-//! when that time is over.
+//! leader it is only good for this term, and only if it gets there within a short time by the leader's
+//! clock. The `retry` comes when that time is over. The leader takes all lines in the order in which they
+//! came.
 //!
 //! # A node with an empty folder
 //!
@@ -89,6 +92,8 @@ const LOST: Clock = 5000;
 const SLOW: Clock = 3000;
 /// And then it doesn't want it back for a while.
 const AWAY: Clock = 5000;
+/// A candidate waits at most for so long for a vote of a node that is at work.
+const VOTE: Clock = 8000;
 /// A new leader is there for so long: then there is no answer any more from the one before.
 const SETTLED_IN: Clock = 500;
 const HELLO: Clock = 300;
@@ -181,7 +186,12 @@ struct Append {
 
 enum Role {
     Follower,
-    Candidate { trial: bool, yes: Vec<bool> },
+    Candidate {
+        trial: bool,
+        /// `None`: no answer yet.
+        yes: Vec<Option<bool>>,
+        since: Clock,
+    },
     Leader(Lead),
 }
 
@@ -263,6 +273,8 @@ pub struct Member<F: Folder> {
     /// When this node loses its patience.
     patience: Clock,
     ticked: Clock,
+    /// When the last one of all messages and lines came.
+    last_came: Clock,
     /// The last write to the disk, or the highest number if it was in this round.
     saved: Clock,
     /// If there is no other write until then, what is settled gets one of its own.
@@ -349,6 +361,7 @@ impl<F: Folder> Member<F> {
             pause: 0,
             patience: 0,
             ticked: now,
+            last_came: 0,
             saved: now,
             next_save: now + SAVE,
             links: vec![false; nodes],
@@ -461,8 +474,13 @@ impl<F: Folder> Member<F> {
             self.leader_heard = now;
             self.be_patient(now);
         }
-        if let Role::Leader(lead) = &mut self.role {
-            lead.others[node].heard = lead.others[node].heard.max(now);
+        match &mut self.role {
+            Role::Leader(lead) => lead.others[node].heard = lead.others[node].heard.max(now),
+            // It is there, but its disk is slow, and it can't promise its vote before that is written down.
+            Role::Candidate { yes, since, .. } if yes[node].is_none() && now < *since + VOTE => {
+                self.patience = self.patience.max(now + PATIENCE);
+            }
+            _ => {}
         }
     }
 
@@ -489,6 +507,7 @@ impl<F: Folder> Member<F> {
 
     /// A client of this node wants this, since `since`: only writes, or only `get`s.
     pub fn ask(&mut self, number: u64, ops: Vec<Op>, since: Clock) {
+        self.last_came = self.last_came.max(since);
         let ask = Ask {
             asker: Asker::Here(number),
             ops,
@@ -530,7 +549,11 @@ impl<F: Folder> Member<F> {
         }
     }
 
-    pub fn message(&mut self, now: Clock, message: Message) -> Result<()> {
+    /// What another node said. It was here at `came` already, but there was no time for it until now.
+    pub fn message(&mut self, now: Clock, came: Clock, message: Message) -> Result<()> {
+        // Something that came later was here before it: then nobody knows how long it was held up.
+        let came = if came >= self.last_came { came } else { now };
+        self.last_came = self.last_came.max(came);
         let Message {
             from,
             known,
@@ -618,8 +641,9 @@ impl<F: Folder> Member<F> {
                     Role::Candidate {
                         trial: mine,
                         yes: got,
-                    } if *mine == trial && yes && term == asked => {
-                        got[from] = true;
+                        ..
+                    } if *mine == trial && (term == asked || !yes) => {
+                        got[from] = Some(yes);
                     }
                     _ => {}
                 }
@@ -711,8 +735,8 @@ impl<F: Folder> Member<F> {
                 };
                 let gets = ask.ops.iter().filter(|op| op.is_get()).count();
                 let good = !ask.ops.is_empty() && (gets == 0 || gets == ask.ops.len());
-                if good && self.is_leader() && term == self.term() && now <= until {
-                    self.take(ask);
+                if good && self.is_leader() && term == self.term() && came <= until {
+                    self.take(ask, now > until);
                 } else {
                     self.answer(ask.asker, Reply::Refused);
                 }
@@ -1013,27 +1037,35 @@ impl<F: Folder> Member<F> {
                 self.forwarded.insert(number, forwarded);
             }
         }
-        if self.is_leader() || self.leader_to_ask(now).is_some() {
+        // If the votes that are missing come late, because of a slow disk, a line doesn't have to start again.
+        let hopes = match &self.role {
+            Role::Candidate { trial, since, .. } => !trial && now < since + VOTE,
+            _ => false,
+        };
+        let has_leader = self.is_leader() || self.leader_to_ask(now).is_some();
+        if has_leader || hopes {
             self.had_leader = now;
         }
 
         if self.saved > now {
             // Such a small thing must not keep a slow disk from its real work.
             self.saved = now;
-            self.next_save = now + SAVE.max(5 * pause);
+            self.next_save = now + (5 * pause).clamp(SAVE, 15 * SAVE);
         }
         let news = self.journal.settled_is_news() || self.who_is_news;
         if !news {
             self.next_save = now + SAVE;
-        } else if now >= self.next_save {
+        } else if now >= self.next_save && (has_leader || self.who_is_news) {
+            // Without a leader, the disk may be needed for a vote soon.
             self.write(None, None)?;
         }
         self.watch(now);
         Ok(())
     }
 
-    /// This leader was held up for long, most likely by its disk. If another node has everything already, it
-    /// is quicker and should lead. If all are as slow, nobody has.
+    /// This leader was held up for long, most likely by its disk. If more than half of the nodes have
+    /// everything already without it, they are quicker, and one of them should lead. If they need this node
+    /// or are as slow themselves, nothing would be better with another leader.
     fn hand_over(&mut self, now: Clock) {
         let last = self.journal.last().index;
         let Role::Leader(lead) = &self.role else {
@@ -1042,10 +1074,9 @@ impl<F: Folder> Member<F> {
         let ready = |node: &usize| {
             lead.others[*node].same == last && self.links[*node] && self.seen[*node].1
         };
-        let Some(to) = self.others().find(ready) else {
-            return;
-        };
-        if self.journal.settled() == last {
+        let ready: Vec<usize> = self.others().filter(ready).collect();
+        if lead.unsaved.is_empty() && self.enough(ready.len()) && self.journal.settled() == last {
+            let to = ready[0];
             let term = self.term();
             self.stop_following();
             self.patience = now + AWAY;
@@ -1140,9 +1171,13 @@ impl<F: Folder> Member<F> {
         if self.journal.last() < self.who.floor {
             return Ok(());
         }
-        let mut yes = vec![false; self.nodes];
-        yes[self.me] = true;
-        self.role = Role::Candidate { trial, yes };
+        let mut yes = vec![None; self.nodes];
+        yes[self.me] = Some(true);
+        self.role = Role::Candidate {
+            trial,
+            yes,
+            since: now,
+        };
         let term = self.term() + 1;
         if !trial {
             let vote = Vote::For(self.me);
@@ -1164,10 +1199,10 @@ impl<F: Folder> Member<F> {
     }
 
     fn count_votes(&mut self, now: Clock) -> Result<()> {
-        let Role::Candidate { trial, yes } = &self.role else {
+        let Role::Candidate { trial, yes, .. } = &self.role else {
             return Ok(());
         };
-        if !self.enough(yes.iter().filter(|yes| **yes).count()) {
+        if !self.enough(yes.iter().filter(|yes| **yes == Some(true)).count()) {
             return Ok(());
         }
         if *trial {
@@ -1177,8 +1212,8 @@ impl<F: Folder> Member<F> {
             term: self.term(),
             what: What::Start(self.who.id),
         };
+        // It goes to the others and to the disk in this round, together with what waits here.
         let start = self.journal.last().index + 1;
-        self.write(None, Some((start, &[entry])))?;
         self.leader = Some(self.me);
         self.leader_since = now;
         self.role = Role::Leader(Lead {
@@ -1197,7 +1232,7 @@ impl<F: Folder> Member<F> {
             small: VecDeque::new(),
             big: (0..self.nodes).map(|_| VecDeque::new()).collect(),
             turn: 0,
-            unsaved: Vec::new(),
+            unsaved: vec![entry],
             writes: VecDeque::new(),
             unsettled_bytes: 0,
             got_on: now,
@@ -1206,15 +1241,20 @@ impl<F: Folder> Member<F> {
         Ok(())
     }
 
-    /// As the leader: this will be done here.
-    fn take(&mut self, ask: Ask) {
+    /// As the leader: this will be done here. If it is `old`, it came in time, but this node was busy, and
+    /// it may have got `retry` meanwhile. Then nothing that comes from now on may get in front of it, so it
+    /// doesn't wait for a turn.
+    fn take(&mut self, mut ask: Ask, old: bool) {
+        if old {
+            ask.until = Clock::MAX;
+        }
         let Role::Leader(lead) = &mut self.role else {
             return self.give_back(ask);
         };
         if ask.ops[0].is_get() {
             lead.beat_now = true;
             lead.reads.push((lead.beat + 1, ask));
-        } else if ask.bytes() <= self.limits.big {
+        } else if old || ask.bytes() <= self.limits.big {
             lead.small.push_back(ask);
         } else {
             let from = match ask.asker {
@@ -1275,7 +1315,7 @@ impl<F: Folder> Member<F> {
                 continue;
             }
             if self.is_leader() {
-                self.take(ask);
+                self.take(ask, false);
                 continue;
             }
             let bytes = ask.bytes();

@@ -174,7 +174,10 @@ fuzz_target!(|data: (&[u8], Vec<(bool, [u8; 3], u8, bool, u8, Say)>)| {
         assert_eq!(len, bytes.len());
         assert_eq!(Message::from_bytes(bytes, check).as_ref(), Some(&message));
         // It may end with a message that something can't be, but not with a panic.
-        if member.message(now, message).is_err() {
+        if member
+            .message(now, now.saturating_sub(id as u64), message)
+            .is_err()
+        {
             return;
         }
     }

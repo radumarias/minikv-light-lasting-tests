@@ -26,6 +26,8 @@ struct Node {
     disk_time: u64,
     /// It is at work with its disk: since when, until when, and what it says then.
     busy: (u64, u64),
+    /// Did one write take too long then?
+    hangs: bool,
     unsaid: Vec<(u64, Vec<Out>)>,
     /// When its way to the network is free again.
     way_free: u64,
@@ -35,16 +37,12 @@ struct Node {
 const HANGS: u64 = 4000;
 const HANGS_FOR_SURE: u64 = 4500;
 
-impl Node {
-    fn hangs(&self) -> bool {
-        2 * self.disk_time >= HANGS
-    }
-}
-
 struct Letter {
     /// Until `at`, parts of it arrive.
     from_time: u64,
     at: u64,
+    /// Is it there, but the node has no time for it?
+    came: Option<u64>,
     from: usize,
     to: usize,
     to_start: usize,
@@ -125,6 +123,11 @@ pub enum GroupAct {
         part: usize,
         power: bool,
     },
+    /// Each write to the disk takes so long now.
+    Disk {
+        node: usize,
+        time: u16,
+    },
     /// The folder is lost, and the node starts with an empty one, while all the others are there.
     Lose(usize),
 }
@@ -141,6 +144,7 @@ impl Group {
             said: Vec::new(),
             disk_time: 0,
             busy: (0, 0),
+            hangs: false,
             unsaid: Vec::new(),
             way_free: 0,
         });
@@ -246,7 +250,7 @@ impl Group {
         let this = &mut self.nodes[node];
         this.member = None;
         this.unsaid.clear();
-        this.busy = (0, 0);
+        (this.busy, this.hangs) = ((0, 0), false);
         if power {
             this.disk.power_cut(&mut self.dice);
         } else {
@@ -281,6 +285,15 @@ impl Group {
 
     pub fn set_disk_time(&mut self, node: usize, milliseconds: u64) {
         self.nodes[node].disk_time = milliseconds;
+    }
+
+    /// All disks are quick again, and what they had to do is done.
+    fn quick_disks(&mut self) {
+        self.nodes.iter_mut().for_each(|node| node.disk_time = 0);
+        let busy = self.nodes.iter().map(|node| node.busy.1).max();
+        while self.now < busy.unwrap_or(0) {
+            self.run(20);
+        }
     }
 
     /// What is on its way never arrives.
@@ -350,6 +363,10 @@ impl Group {
             for (k, client) in clients.iter_mut().enumerate() {
                 if client.place != usize::MAX {
                     match self.heard(client.place) {
+                        // It can't connect to a node that is off, and goes on.
+                        None if !self.runs(client.node) => {
+                            client.node = (client.node + 1) % self.len();
+                        }
                         None => continue,
                         Some(Reply::Answers(_)) => client.since = self.now,
                         Some(_) => client.node = (client.node + 1) % self.len(),
@@ -434,6 +451,11 @@ impl Group {
     /// One step of a node, with those of these letters that are for it.
     fn step(&mut self, node: usize, there: &[Letter]) {
         let (now, clock) = (self.now, self.clock(node));
+        let Node {
+            clock_from,
+            clock_speed,
+            ..
+        } = self.nodes[node];
         let ready = self.nodes[node]
             .unsaid
             .iter()
@@ -448,13 +470,14 @@ impl Group {
             .iter()
             .filter(|l| l.to == node && l.to_start == starts);
         if now < self.nodes[node].busy.1 {
-            if now >= self.nodes[node].busy.0 + HANGS_FOR_SURE && self.nodes[node].hangs() {
+            if now >= self.nodes[node].busy.0 + HANGS_FOR_SURE && self.nodes[node].hangs {
                 self.no_answer(node);
             }
             // They wait until it has time.
             let at = self.nodes[node].busy.1;
             self.letters.extend(mine.map(|l| Letter {
                 at,
+                came: l.came.or(Some(l.at)),
                 bytes: l.bytes.clone(),
                 ..*l
             }));
@@ -472,7 +495,7 @@ impl Group {
             .filter(|l| l.to == node && l.to_start == starts);
         heard.extend(coming.filter(|l| l.from_time <= now).map(|l| l.from));
         let syncs = self.nodes[node].disk.syncs();
-        let hung = self.nodes[node].busy.1 > 0 && self.nodes[node].hangs();
+        let hung = std::mem::take(&mut self.nodes[node].hangs);
         self.nodes[node].busy = (0, 0);
         let Some(member) = &mut self.nodes[node].member else {
             return;
@@ -486,7 +509,8 @@ impl Group {
             let (len, check) = frame(*start);
             assert_eq!(len, bytes.len());
             let message = Message::from_bytes(bytes, check).expect("its own bytes");
-            done = done.and_then(|()| member.message(clock, message));
+            let came = clock_from + letter.came.unwrap_or(letter.at) * clock_speed / 1000;
+            done = done.and_then(|()| member.message(clock, came, message));
         }
         heard.into_iter().for_each(|from| member.heard(clock, from));
         done = done
@@ -508,6 +532,7 @@ impl Group {
         self.say(node, syncs, out);
         let this = &mut self.nodes[node];
         let busy = (this.disk.syncs() - syncs) as u64 * this.disk_time;
+        this.hangs = busy > 0 && 2 * this.disk_time >= HANGS;
         this.busy = if busy > 0 { (now, now + busy) } else { (0, 0) };
         match done {
             Ok(()) => self.check_settled(node),
@@ -592,6 +617,7 @@ impl Group {
                         self.letters.push(Letter {
                             from_time,
                             at,
+                            came: None,
                             from,
                             to,
                             to_start: self.nodes[to].starts,
@@ -649,6 +675,7 @@ impl Group {
                     }
                 }
             }
+            GroupAct::Disk { node, time } => self.set_disk_time(node % count, *time as u64),
             GroupAct::Way { from, to, works } => self.set_way(from % count, to % count, *works),
             GroupAct::Alone(node) => self.alone(node % count),
             GroupAct::AllWays => self.all_ways(),
@@ -669,6 +696,7 @@ impl Group {
                 }
             }
             GroupAct::Lose(node) => {
+                self.quick_disks();
                 let node = node % count;
                 let others: Vec<usize> = (0..count).filter(|n| *n != node).collect();
                 // The others have to be there, and none of them may still miss what it lost itself.
@@ -691,6 +719,7 @@ impl Group {
     /// All trouble is over. Everything works again within 10 seconds, all nodes agree, and all answers fit
     /// what they agreed on.
     pub fn check(mut self) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        self.quick_disks();
         self.all_ways();
         (self.slow, self.rough) = (20, false);
         for node in 0..self.len() {
@@ -719,8 +748,12 @@ impl Group {
             assert!(self.now < end, "they don't agree");
             self.run(50);
         }
-        // Then all is on the disks too.
-        self.run(2000);
+        // Then all is on the disks too, but after a slow time not at once.
+        let saved = |node: &Node| !node.member.as_ref().unwrap().journal().settled_is_news();
+        while !self.nodes.iter().all(saved) {
+            assert!(self.now < end + 20_000, "what is settled is never saved");
+            self.run(50);
+        }
         let writes = |node: &Node| {
             let entries = node.member.as_ref().unwrap().journal();
             let entries = entries.entries(1, usize::MAX).unwrap().into_iter();

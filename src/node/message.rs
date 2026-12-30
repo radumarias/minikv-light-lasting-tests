@@ -75,8 +75,8 @@ pub enum Body {
         beat: u64,
         index: u64,
     },
-    /// Do this for me, but only if you are the leader of this term and your clock says no more than
-    /// `until`.
+    /// Do this for me, but only if you are the leader of this term and your clock said no more than `until`
+    /// when this came.
     Forward {
         term: u64,
         number: u64,
