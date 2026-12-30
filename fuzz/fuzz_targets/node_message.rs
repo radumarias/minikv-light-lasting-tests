@@ -36,7 +36,8 @@ fn pos((term, index): (u8, u8)) -> Pos {
 fn ops(kinds: Vec<u8>) -> Vec<Op> {
     let ops = kinds.into_iter().map(|kind| match kind % 4 {
         0 => Op::Del(vec![kind]),
-        1 | 2 => Op::Put(vec![kind], vec![kind]),
+        2 => Op::Put(vec![kind], vec![kind]),
+        1 => Op::Swap(vec![kind + 1], vec![kind + 1], vec![kind]),
         _ => Op::Get(vec![kind]),
     });
     ops.collect()
@@ -131,7 +132,11 @@ fuzz_target!(|data: (&[u8], Vec<(bool, [u8; 3], u8, bool, u8, Say)>)| {
                     None if answers % 2 == 1 => Reply::SettledAt(answers as u64 / 2),
                     None => Reply::Unknown,
                     Some(false) => Reply::Refused,
-                    Some(true) => Reply::Answers(vec![Answer::Missing; answers as usize]),
+                    Some(true) => {
+                        let mut all = vec![Answer::Missing; answers as usize];
+                        all.iter_mut().step_by(3).for_each(|one| *one = Answer::No);
+                        Reply::Answers(all)
+                    }
                 },
             },
             Say::Lead(term) => Body::Lead { term: term as u64 },

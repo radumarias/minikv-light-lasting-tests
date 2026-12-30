@@ -5,11 +5,15 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use crate::cli::{self, Line, MAX_LINE};
+use crate::format::{MAX_KEY, MAX_VALUE};
 use crate::node::message::{Answer, Op};
 
 /// So much of what a client sent without waiting is done together.
 const MAX_OPS: usize = 1000;
 const MAX_BYTES: usize = 256 << 10;
+
+/// The longest right line with a `swap`.
+pub const MAX_SWAP: usize = "swap ".len() + MAX_KEY + 2 * (" ".len() + MAX_VALUE);
 
 /// The next thing to do for a client.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +46,16 @@ pub fn parse(line: &[u8]) -> Result<Op, String> {
             }
             cli::sizes_fit(key, b"").map(|()| Op::Get(key.into()))
         }
+        [b's', b'w', b'a', b'p', b' ', rest @ ..] => {
+            let mut parts = rest.splitn(3, |b| *b == b' ');
+            let (Some(key), Some(old), Some(new)) = (parts.next(), parts.next(), parts.next())
+            else {
+                return Err("a swap needs a key, the old value and the new one".into());
+            };
+            cli::sizes_fit(key, old)
+                .and_then(|()| cli::sizes_fit(key, new))
+                .map(|()| Op::Swap(key.into(), old.into(), new.into()))
+        }
         [b'p', b'u', b't', b' ', ..] | [b'd', b'e', b'l', b' ', ..] => cli::parse_line(line)
             .and_then(|line| match line {
                 Line::Put(key, value, None) => Ok(Op::Put(key.into(), value.into())),
@@ -50,7 +64,7 @@ pub fn parse(line: &[u8]) -> Result<Op, String> {
                     "a node takes no line with a time".into(),
                 )),
             }),
-        _ => return Err("it is none of: put K V, del K, get K".into()),
+        _ => return Err("it is none of: put K V, del K, swap K OLD NEW, get K".into()),
     };
     parsed.map_err(|e| e.to_string())
 }
@@ -71,7 +85,11 @@ impl Lines {
         let new = &self.buf[self.searched..];
         let Some(len) = new.iter().position(|b| *b == b'\n') else {
             self.searched = self.buf.len();
-            if self.searched - self.from > MAX_LINE {
+            let most = match self.buf[self.from..].starts_with(b"swap ") {
+                true => MAX_SWAP,
+                false => MAX_LINE,
+            };
+            if self.searched - self.from > most {
                 self.too_long = true;
             }
             if self.too_long {
@@ -122,6 +140,7 @@ pub fn add_answer(to: &mut Vec<u8>, answer: &Answer) {
             }
         }
         Answer::Missing => to.extend_from_slice(b"none\n"),
+        Answer::No => to.extend_from_slice(b"no\n"),
     }
 }
 
@@ -131,6 +150,7 @@ pub fn answer_len(answer: &Answer) -> usize {
         Answer::Value(value) => b"value \n".len() + value.len(),
         Answer::Ok(_) => b"ok \n".len() + 20,
         Answer::Missing => b"none\n".len(),
+        Answer::No => b"no\n".len(),
     }
 }
 

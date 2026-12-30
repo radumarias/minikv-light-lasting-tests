@@ -235,6 +235,179 @@ fn a_lost_folder_waits_for_all_others() {
     }
 }
 
+fn swap(key: &str, old: &str, new: &str) -> Vec<Op> {
+    vec![Op::Swap(key.into(), old.into(), new.into())]
+}
+
+/// The user's example: ten clients want the same seat at the same moment, and now and then a node dies.
+#[test]
+fn only_one_swap_wins() {
+    let mut heard = 0;
+    for seed in 0..200 {
+        let mut group = working(3, seed);
+        group.insist(&[0], put("seat", "free"));
+        group.slow = [5, 80, 300][seed as usize % 3];
+        let names: Vec<String> = (0..10).map(|i| format!("name{i}")).collect();
+        let ask = |(i, name): (usize, &String)| group.ask(i % 3, swap("seat", "free", name));
+        let places: Vec<usize> = names.iter().enumerate().map(ask).collect();
+        if seed % 4 > 0 {
+            group.run(seed * 7 % 500);
+            group.stop(group.leader().unwrap_or(0), seed % 4 == 1);
+        }
+        group.run(12_000);
+        let (mut winner, mut lost) = (None, 0);
+        for (name, place) in names.iter().zip(places) {
+            match group.heard(place) {
+                Some(Reply::Answers(answers)) => match answers[0] {
+                    Answer::Ok(_) => assert_eq!(winner.replace(name), None, "two have won"),
+                    Answer::No => lost += 1,
+                    _ => panic!("{answers:?}"),
+                },
+                _ => assert!(seed % 4 > 0, "a retry without a reason"),
+            }
+        }
+        (0..3).for_each(|node| group.start(node));
+        let there = group.insist(&[seed as usize % 3], get("seat"));
+        match winner {
+            Some(name) => assert_eq!(there, value(name)),
+            None => assert!(lost == 0 || there != value("free")),
+        }
+        heard += winner.is_some() as usize;
+        group.check();
+    }
+    assert!(heard > 100, "{heard}");
+}
+
+/// The old leader doesn't know what the others have done meanwhile. And the write that would make it a `no`
+/// is only in its own list, so it is gone later.
+#[test]
+fn a_cut_off_leader_says_no_no() {
+    for seed in 0..30 {
+        let mut group = working(3, seed);
+        group.insist(&[0], put("seat", "taken"));
+        let old = group.leader().unwrap();
+        group.run(300);
+        group.alone(old);
+        let others = [(old + 1) % 3, (old + 2) % 3];
+        group.insist(&others[..1], put("seat", "free"));
+        let mut asked = vec![group.ask(old, swap("seat", "free", "a"))];
+        asked.push(group.ask(old, put("bread", "lost")));
+        asked.push(group.ask(old, swap("bread", "1", "2")));
+        group.run(8000);
+        for place in asked {
+            let heard = group.heard(place);
+            assert!(
+                !matches!(heard, Some(Reply::Answers(_)) | None),
+                "{heard:?}"
+            );
+        }
+        group.all_ways();
+        let done = group.insist(&[old], swap("seat", "free", "a"));
+        assert!(matches!(done[..], [Answer::Ok(_)]));
+        assert_eq!(
+            group.insist(&[old], swap("bread", "lost", "1")),
+            [Answer::No]
+        );
+        group.check();
+    }
+}
+
+/// The value is another one only because of a write that isn't settled, and gets lost with the leader. So
+/// nobody may hear of it, though more than half of the others say that this is still the leader.
+#[test]
+fn a_no_waits_for_what_made_it_one() {
+    for seed in 0..40 {
+        let mut group = working(5, seed);
+        group.insist(&[0], put("seat", "free"));
+        group.run(300);
+        let first = group.leader().unwrap();
+        let second = (first + 1) % 5;
+        let big = put("seat", &"x".repeat(10_000));
+        let mut leader = first;
+        if seed % 2 == 0 {
+            // The write is from the leader before, and only the new one has it too.
+            (2..5).for_each(|i| group.set_way(first, (first + i) % 5, false));
+            let last = group.member(first).unwrap().journal().last().index;
+            group.ask(first, big);
+            group.run_until(|group| group.member(second).unwrap().journal().last().index > last);
+            group.stop(first, true);
+            group.all_ways();
+            // From now on it takes 10 seconds until another one has it.
+            group.rate = Some(1);
+            while !group.member(second).unwrap().is_leader() {
+                group.act(&GroupAct::Stand(second));
+                group.run(30);
+            }
+            leader = second;
+        } else {
+            group.rate = Some(1);
+            group.ask(leader, big);
+            group.run(50);
+        }
+        let place = group.ask(leader, swap("seat", "free", "a"));
+        group.run(1000);
+        assert!(group.member(leader).unwrap().is_leader());
+        assert_eq!(group.heard(place), None);
+        group.stop(leader, true);
+        group.drop_letters();
+        group.rate = None;
+        let done = group.insist(&[(leader + 1) % 5], swap("seat", "free", "b"));
+        assert!(matches!(done[..], [Answer::Ok(_)]));
+        group.check();
+    }
+}
+
+/// Lines that are sent together: each one sees what those in front of it did. The big new values come back
+/// from the leader only as a number, and that has to be the right one, also behind a `no`.
+#[test]
+fn swaps_that_are_sent_together() {
+    for seed in 0..12 {
+        let mut group = Group::new(3, seed);
+        group.limits = Some(Limits {
+            append: 1000,
+            unsettled: 10_000,
+            big: 100,
+            forward: 50_000,
+        });
+        group.start_all();
+        group.insist(&[0], put("a", "0"));
+        let big = |n: u8| n.to_string().repeat(300);
+        let ops = [
+            swap("a", "1", "x"),
+            swap("a", "0", &big(1)),
+            swap("a", "0", &big(2)),
+            swap("a", &big(2), &big(3)),
+            swap("a", &big(1), &big(4)),
+            swap("b", "", &big(5)),
+            vec![Op::Del(b"a".to_vec())],
+            swap("a", &big(4), &big(6)),
+            put("a", &big(7)),
+            swap("a", &big(7), &big(8)),
+        ];
+        let node = seed as usize % 3;
+        let answers = group.insist(&[node], ops.concat());
+        let done: Vec<bool> = answers.iter().map(|a| matches!(a, Answer::Ok(_))).collect();
+        let (yes, no) = (true, false);
+        assert_eq!(done, [no, yes, no, no, yes, no, yes, no, yes, yes]);
+        assert_eq!(group.insist(&[node], get("a")), value(&big(8)));
+        // Nothing of it is in the list twice or missing.
+        assert_eq!(group.check().len(), 6);
+    }
+}
+
+/// Many ask for something that isn't there. That is no work for the disk, and nobody waits long.
+#[test]
+fn nothing_but_no() {
+    let mut group = working(3, 5);
+    let last = group.member(0).unwrap().journal().last();
+    let longest = group.longest_wait(30, 20_000, |_, _| swap("milk", "3", "4").remove(0));
+    assert!(longest < 500, "{longest}");
+    assert_eq!(group.member(0).unwrap().journal().last(), last);
+    let no = |asked: &&minikv_testkit::group::Asked| matches!(&asked.heard, Some((_, Reply::Answers(a))) if a[..] == [Answer::No]);
+    assert!(group.history.all.iter().filter(no).count() > 1000);
+    group.check();
+}
+
 /// The node with the empty folder must remember which list it has to get back, also if it is stopped
 /// before it has it.
 #[test]

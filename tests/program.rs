@@ -110,6 +110,109 @@ fn the_example() {
 }
 
 #[test]
+fn a_swap() {
+    let shop = shop();
+    let no = || (1, "no\n".to_string());
+    // No folder is made, and nothing in an empty one.
+    assert_eq!(shop.say("swap seat free anna"), no());
+    assert!(!shop.dir.exists());
+    fs::create_dir(&shop.dir).unwrap();
+    assert_eq!(shop.say("swap seat free anna"), no());
+    assert_eq!(
+        shop.run(&[b"swap", b"seat", b"", b"anna"]),
+        (1, b"no\n".to_vec())
+    );
+    assert_eq!(fs::read_dir(&shop.dir).unwrap().count(), 0);
+
+    assert_eq!(shop.say("put seat free"), ok("ok 1\n"));
+    assert_eq!(shop.say("swap seat free anna"), ok("ok 2\n"));
+    let before = fs::read(shop.data()).unwrap();
+    for wrong in [
+        "swap seat free bob",
+        "swap seat ann bob",
+        "swap seat annaa bob",
+        "swap x free a",
+    ] {
+        assert_eq!(shop.say(wrong), no());
+    }
+    assert!(
+        fs::read(shop.data()).unwrap() == before,
+        "a no changes nothing"
+    );
+    assert_eq!(shop.say("get seat"), ok("anna\n"));
+    // The same value once more is a write too, and so is the way back.
+    assert_eq!(shop.say("swap seat anna anna"), ok("ok 3\n"));
+    assert_eq!(shop.say("swap seat anna free"), ok("ok 4\n"));
+    assert_eq!(shop.say("del seat"), ok("ok 5\n"));
+    assert_eq!(shop.say("swap seat free anna"), no());
+
+    // Any bytes, and nothing at all.
+    let odd = b" a\n\xff ttl 5";
+    assert_eq!(shop.run(&[b"put", b"a key", b""]).0, 0);
+    assert_eq!(
+        shop.run(&[b"swap", b"a key", b"", odd]),
+        (0, b"ok 7\n".to_vec())
+    );
+    assert_eq!(
+        shop.run(&[b"swap", b"a key", odd, b""]),
+        (0, b"ok 8\n".to_vec())
+    );
+    assert_eq!(shop.run(&[b"get", b"a key"]), (0, b"\n".to_vec()));
+    // Lines for `load` and `batch` have no swap.
+    assert_eq!(
+        shop.load(b"put a 1\nswap a 1 2\nput a 3\n"),
+        (2, b"ok 9\n".to_vec())
+    );
+    assert_eq!(shop.batch(b"swap a 1 2\n"), (2, "".into()));
+    assert_eq!(shop.say("get a"), ok("1\n"));
+}
+
+#[test]
+fn a_swap_and_the_time() {
+    let shop = shop();
+    assert_eq!(shop.say("put a 1 ttl 1"), ok("ok 1\n"));
+    assert_eq!(shop.say("put b 1 ttl 1"), ok("ok 2\n"));
+    // The new value stays for good.
+    assert_eq!(shop.say("swap a 1 2"), ok("ok 3\n"));
+    thread::sleep(Duration::from_millis(1100));
+    assert_eq!(shop.say("swap b 1 2"), (1, "no\n".into()));
+    assert_eq!(shop.say("scan"), ok("a\t2\n"));
+}
+
+/// Each of them wants the same seat, again and again. One gets it each time.
+#[test]
+fn only_one_swap_wins() {
+    let shop = shop();
+    for round in 0..15 {
+        assert_eq!(shop.say("put seat free").0, 0);
+        let winners: Vec<usize> = thread::scope(|scope| {
+            let all: Vec<_> = (0..10)
+                .map(|i| {
+                    (
+                        i,
+                        scope.spawn({
+                            let shop = &shop;
+                            move || shop.say(&format!("swap seat free name{i}"))
+                        }),
+                    )
+                })
+                .collect();
+            let done = all
+                .into_iter()
+                .map(|(i, thread)| (i, thread.join().unwrap()));
+            done.filter(|(_, (code, out))| {
+                assert!(*code == 0 && out.starts_with("ok ") || *code == 1 && out == "no\n");
+                *code == 0
+            })
+            .map(|(i, _)| i)
+            .collect()
+        });
+        assert_eq!(winners.len(), 1, "round {round}");
+        assert_eq!(shop.say("get seat"), ok(&format!("name{}\n", winners[0])));
+    }
+}
+
+#[test]
 fn reading_makes_no_folder() {
     let shop = shop();
     assert_eq!(shop.say("get milk"), (1, "".into()));
@@ -187,6 +290,13 @@ fn wrong_commands_do_nothing() {
         &[b"get", &long_key],
         &[b"get", b"a", b"b"],
         &[b"scan", b"a"],
+        &[b"swap"],
+        &[b"swap", b"a"],
+        &[b"swap", b"a", b"b"],
+        &[b"swap", b"a", b"b", b"c", b"d"],
+        &[b"swap", b"a", b"b", b"c", b"ttl", b"5"],
+        &[b"swap", b"", b"b", b"c"],
+        &[b"swap", &long_key, b"b", b"c"],
         &[b"compact", b"a"],
         &[b"load", b"a"],
         &[b"batch", b"a"],
@@ -457,13 +567,23 @@ fn damage_ends_with_3_and_changes_nothing() {
     bytes[at] ^= 4;
     fs::write(shop.data(), &bytes).unwrap();
     for say in [
-        "get a", "get x", "scan", "put a 1", "del a", "compact", "load", "batch",
+        "get a",
+        "get x",
+        "scan",
+        "put a 1",
+        "del a",
+        "compact",
+        "load",
+        "batch",
+        "swap a 1 2",
+        "swap a 2 1",
+        "swap x 1 2",
     ] {
         assert_eq!(shop.say(say), (3, "".into()), "{say}");
         assert_eq!(fs::read(shop.data()).unwrap(), bytes);
     }
     fs::remove_file(shop.data()).unwrap();
-    for say in ["get a", "scan", "put a 1", "load"] {
+    for say in ["get a", "scan", "put a 1", "load", "swap a 1 2"] {
         assert_eq!(shop.say(say), (3, "".into()), "{say}");
     }
 }
@@ -472,7 +592,7 @@ fn damage_ends_with_3_and_changes_nothing() {
 fn a_file_where_the_folder_should_be() {
     let shop = shop();
     fs::write(&shop.dir, "mine").unwrap();
-    for say in ["get a", "scan", "put a 1", "load"] {
+    for say in ["get a", "scan", "put a 1", "load", "swap a 1 2"] {
         assert_eq!(shop.say(say), (3, "".into()), "{say}");
     }
     assert_eq!(fs::read_to_string(&shop.dir).unwrap(), "mine");
@@ -629,6 +749,7 @@ fn every_sync_comes_before_the_ok() {
     let note = ["write minikv.note", "sync minikv.note", "sync shop"];
     assert_eq!(first[first.len() - 8..], [&note[..], &change].concat());
     assert_eq!(steps("put a 2"), change);
+    assert_eq!(steps("swap a 2 3"), change);
     let compact = [
         "write minikv.data.new",
         "sync minikv.data.new",

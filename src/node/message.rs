@@ -107,6 +107,8 @@ pub enum Op {
     Put(Vec<u8>, Vec<u8>),
     Del(Vec<u8>),
     Get(Vec<u8>),
+    /// The key, the value that it must have, and the new one.
+    Swap(Vec<u8>, Vec<u8>, Vec<u8>),
 }
 
 impl Op {
@@ -114,6 +116,7 @@ impl Op {
         match self {
             Op::Put(key, value) => key.len() + value.len(),
             Op::Del(key) | Op::Get(key) => key.len(),
+            Op::Swap(key, old, new) => key.len() + old.len() + new.len(),
         }
     }
 
@@ -127,6 +130,8 @@ pub enum Answer {
     Ok(u64),
     Value(Vec<u8>),
     Missing,
+    /// To a `swap`: the key had another value, or none.
+    No,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -242,6 +247,10 @@ impl Op {
                 to.push(3);
                 add_block(to, key);
             }
+            Op::Swap(key, old, new) => {
+                to.push(4);
+                [key, old, new].iter().for_each(|part| add_block(to, part));
+            }
         }
     }
 
@@ -250,6 +259,7 @@ impl Op {
             1 => Op::Put(key(from)?, value(from)?),
             2 => Op::Del(key(from)?),
             3 => Op::Get(key(from)?),
+            4 => Op::Swap(key(from)?, value(from)?, value(from)?),
             _ => return None,
         })
     }
@@ -276,6 +286,7 @@ impl Reply {
                         add_block(to, value);
                     }
                     Answer::Missing => to.push(2),
+                    Answer::No => to.push(3),
                 });
             }
         }
@@ -291,6 +302,7 @@ impl Reply {
                     0 => Answer::Ok(from.u64()?),
                     1 => Answer::Value(value(from)?),
                     2 => Answer::Missing,
+                    3 => Answer::No,
                     _ => return None,
                 })
             })?),

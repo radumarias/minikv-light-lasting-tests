@@ -13,9 +13,10 @@ use crate::store::{self, Batch, Writer};
 const PRINTING: &str = "printing the answer";
 
 const USAGE: &str =
-    "minikv <dir> put K V [ttl SECONDS] | del K | get K | scan | compact | load | batch
+    "minikv <dir> put K V [ttl SECONDS] | swap K OLD NEW | del K | get K | scan | compact | load | batch
 minikv <dir> node ID ADDR,ADDR,...
 K has 1 to 1024 bytes, V has 0 to 1000000 bytes, SECONDS is a whole number from 1 to 1000000000.
+swap puts NEW in place of OLD, but only if the value of K is OLD now.
 load reads lines from stdin: put K V, put K V ttl SECONDS, del K or compact.
 batch reads such lines too, but no compact, and makes all of these changes at once.
 node runs one node of a group of 1 to 7. ADDR is host:port, and ID is this node's place in the list,
@@ -68,6 +69,20 @@ fn run(args: &[OsString]) -> Result<u8> {
             let mut batch = Batch::default();
             batch.put(key, value, Some(parse_seconds(seconds)?));
             change(dir, &mut out, |writer| writer.write(&batch))
+        }
+        [b"swap", key, old, new] => {
+            sizes_fit(key, old)?;
+            sizes_fit(key, new)?;
+            let done = match open(dir)? {
+                Some(folder) => locked(&folder, true, || store::swap(&folder, key, old, new))?,
+                None => None,
+            };
+            let Some(number) = done else {
+                print(&mut out, b"no\n")?;
+                return Ok(1);
+            };
+            print(&mut out, format!("ok {number}\n").as_bytes())?;
+            Ok(0)
         }
         [b"del", key] => {
             sizes_fit(key, b"")?;
@@ -150,10 +165,15 @@ fn open_or_make(dir: &OsStr) -> Result<RealFolder> {
     RealFolder::open_or_make(dir).doing("opening the folder of the store")
 }
 
+/// `None` if the folder isn't there.
+fn open(dir: &OsStr) -> Result<Option<RealFolder>> {
+    RealFolder::open(dir).doing("opening the folder of the store")
+}
+
 /// Reads something while nobody writes. `None` if the folder isn't there. The lock is gone afterwards:
 /// nobody may print while holding it, because whoever reads the output may want it too.
 fn read<T>(dir: &OsStr, what: impl FnOnce(&RealFolder) -> Result<T>) -> Result<Option<T>> {
-    let Some(folder) = RealFolder::open(dir).doing("opening the folder of the store")? else {
+    let Some(folder) = open(dir)? else {
         return Ok(None);
     };
     locked(&folder, false, || what(&folder)).map(Some)

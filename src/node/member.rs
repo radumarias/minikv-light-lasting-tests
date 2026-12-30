@@ -18,6 +18,15 @@
 //! list is settled that far, it answers from its own disk. So big values don't go over the network for
 //! every `get`. If that takes too long, because it was away, it says `retry`.
 //!
+//! # Who wins a `swap`
+//!
+//! The leader looks at the value of the key when it puts the line into its list. What counts is the end of
+//! the list, also if that isn't settled yet: whatever the leader puts in now comes right behind it, so
+//! nobody can get in between. If the value is right, an ordinary `put` goes into the list, and the other nodes
+//! needn't know more. If not, nothing does. The answer `no` then waits until everything is settled that was in
+//! the list, because the write that made it a `no` could still get lost. And like a `get` it waits until more
+//! than half of the nodes have said that this is still the leader.
+//!
 //! # When there is more to do than can be done
 //!
 //! A `retry` in such a moment would only make more work, because the client asks again. So a line waits as
@@ -55,7 +64,7 @@
 //!   So it takes the highest term and votes for nobody any more in it, and never for anybody whose list
 //!   ends before the newest one of theirs.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::error::{Error, Result};
 use crate::folder::Folder;
@@ -192,7 +201,7 @@ enum Role {
         yes: Vec<Option<bool>>,
         since: Clock,
     },
-    Leader(Lead),
+    Leader(Box<Lead>),
 }
 
 struct Lead {
@@ -209,7 +218,9 @@ struct Lead {
     turn: usize,
     /// In the list, but not on the disk yet.
     unsaved: Vec<Entry>,
-    /// In the list, but not settled.
+    /// The newest entry of each key, as far as it isn't settled. `None` before the first `swap`.
+    newest: Option<HashMap<Vec<u8>, u64>>,
+    /// In the list, but not settled. Or a `no` that isn't sure yet.
     writes: VecDeque<Unsettled>,
     unsettled_bytes: usize,
     /// The last time that something was settled, or that there was nothing to settle.
@@ -222,9 +233,65 @@ struct Lead {
 struct Unsettled {
     asker: Asker,
     since: Clock,
+    /// Its entries. If there are none, `last` is the one in front of them.
     first: u64,
     last: u64,
     bytes: usize,
+    /// Which of its lines, counted from 0, changed nothing and have no entry.
+    no: Vec<u32>,
+    /// If there are any: they wait for the answers to this beat.
+    beat: u64,
+}
+
+impl Unsettled {
+    /// Which of its lines made this entry?
+    fn line_of(&self, index: u64) -> u32 {
+        let line = (index - self.first) as u32;
+        self.no
+            .iter()
+            .fold(line, |line, no| line + (*no <= line) as u32)
+    }
+}
+
+impl Lead {
+    /// Is this the value of the key at the end of the list?
+    fn is_value<F: Folder>(
+        &mut self,
+        journal: &Journal<F>,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<bool> {
+        let (settled, last) = (journal.settled(), journal.last().index);
+        let end = last + self.unsaved.len() as u64;
+        let newest = self.newest.get_or_insert_with(|| {
+            let unsaved = (last + 1..).zip(&self.unsaved);
+            let unsaved = unsaved.filter_map(|(index, entry)| Some((index, entry.what.key()?)));
+            let all = journal.unsettled_keys().chain(unsaved);
+            all.map(|(index, key)| (key.to_vec(), index)).collect()
+        });
+        if newest.len() as u64 > 1000 + 2 * (end - settled) {
+            newest.retain(|_, index| *index > settled);
+        }
+        let index = newest.get(key).copied();
+        match index.and_then(|index| index.checked_sub(last + 1)) {
+            Some(place) => match &self.unsaved[place as usize].what {
+                What::Put(_, there) => Ok(there == value),
+                _ => Ok(false),
+            },
+            None => journal.is_value(key, index, value),
+        }
+    }
+
+    /// Puts it at the end of the list, which is entry `index` then.
+    fn add(&mut self, index: u64, entry: Entry) {
+        if let (Some(newest), Some(key)) = (&mut self.newest, entry.what.key()) {
+            match newest.get_mut(key) {
+                Some(newest) => *newest = index,
+                None => drop(newest.insert(key.to_vec(), index)),
+            }
+        }
+        self.unsaved.push(entry);
+    }
 }
 
 /// What a leader knows of another node.
@@ -1216,7 +1283,7 @@ impl<F: Folder> Member<F> {
         let start = self.journal.last().index + 1;
         self.leader = Some(self.me);
         self.leader_since = now;
-        self.role = Role::Leader(Lead {
+        self.role = Role::Leader(Box::new(Lead {
             start,
             beat: 0,
             beat_at: now,
@@ -1233,11 +1300,12 @@ impl<F: Folder> Member<F> {
             big: (0..self.nodes).map(|_| VecDeque::new()).collect(),
             turn: 0,
             unsaved: vec![entry],
+            newest: None,
             writes: VecDeque::new(),
             unsettled_bytes: 0,
             got_on: now,
             reads: Vec::new(),
-        });
+        }));
         Ok(())
     }
 
@@ -1282,7 +1350,7 @@ impl<F: Folder> Member<F> {
         self.pass_on(now);
         self.settle(now);
         self.read()?;
-        self.take_turns(now);
+        self.take_turns(now)?;
         self.beat(now);
         Ok(())
     }
@@ -1355,11 +1423,11 @@ impl<F: Folder> Member<F> {
     }
 
     /// As the leader: puts lines into the list, and sends them to the others at once.
-    fn take_turns(&mut self, now: Clock) {
+    fn take_turns(&mut self, now: Clock) -> Result<()> {
         let term = self.term();
         let before = self.journal.last();
         let Role::Leader(lead) = &mut self.role else {
-            return;
+            return Ok(());
         };
         let mut asks = Vec::new();
         let mut bytes = 0;
@@ -1388,10 +1456,23 @@ impl<F: Folder> Member<F> {
         for ask in asks {
             let first = before.index + 1 + lead.unsaved.len() as u64;
             let bytes = ask.bytes();
-            // There are no gets among them.
-            let entries = ask.ops.into_iter().filter_map(What::of);
-            let entries = entries.map(|what| Entry { term, what });
-            lead.unsaved.extend(entries);
+            let mut no = Vec::new();
+            for (line, op) in (0..).zip(ask.ops) {
+                if let Op::Swap(key, old, _) = &op {
+                    if !lead.is_value(&self.journal, key, old)? {
+                        no.push(line);
+                        continue;
+                    }
+                }
+                // There are no gets among them.
+                if let Some(what) = What::of(op) {
+                    let index = before.index + 1 + lead.unsaved.len() as u64;
+                    lead.add(index, Entry { term, what });
+                }
+            }
+            // Only what is asked from now on says that this was still the leader then.
+            lead.beat_now |= !no.is_empty();
+            let beat = if no.is_empty() { 0 } else { lead.beat + 1 };
             lead.unsettled_bytes += bytes;
             lead.writes.push_back(Unsettled {
                 asker: ask.asker,
@@ -1399,6 +1480,8 @@ impl<F: Folder> Member<F> {
                 first,
                 last: before.index + lead.unsaved.len() as u64,
                 bytes,
+                no,
+                beat,
             });
         }
         // As much of it as is sent at once.
@@ -1415,11 +1498,11 @@ impl<F: Folder> Member<F> {
             self.answer(asker, Reply::Refused);
         }
         if entries.is_empty() {
-            return;
+            return Ok(());
         }
         for node in self.others() {
             let Role::Leader(lead) = &mut self.role else {
-                return;
+                return Ok(());
             };
             let other = &mut lead.others[node];
             let ready = other.sent.is_none() && other.next == before.index + 1 && !other.doubts;
@@ -1428,6 +1511,7 @@ impl<F: Folder> Member<F> {
                 self.send_append(node, before, entries.clone());
             }
         }
+        Ok(())
     }
 
     fn send_append(&mut self, node: usize, before: Pos, entries: Vec<Entry>) {
@@ -1446,7 +1530,7 @@ impl<F: Folder> Member<F> {
                 let entry = place.and_then(|place| entries.get_mut(place as usize));
                 if let (true, Some(Sent::New(entry))) = (by == node, entry) {
                     if entry.bytes() > self.limits.big {
-                        let (term, op) = (entry.term, (index - write.first) as u32);
+                        let (term, op) = (entry.term, write.line_of(index));
                         entries[place.unwrap() as usize] = Sent::Yours { term, number, op };
                     }
                 }
@@ -1487,32 +1571,43 @@ impl<F: Folder> Member<F> {
         }
     }
 
-    /// As the leader: what more than half of the nodes have on their disks is settled.
+    /// As the leader: what more than half of the nodes have on their disks is settled. And a `no` is sure when
+    /// they have answered to its beat as well.
     fn settle(&mut self, now: Clock) {
         let Role::Leader(lead) = &mut self.role else {
             return;
         };
         let last = self.journal.last().index;
         let index = more_than_half(lead, self.me, last, |other| other.same);
-        if index < lead.start.max(self.journal.settled() + 1) {
-            return;
+        if index >= lead.start.max(self.journal.settled() + 1) {
+            self.journal.settle(index);
+            lead.got_on = now;
         }
-        self.journal.settle(index);
-        lead.got_on = now;
+        let settled = self.journal.settled();
+        let beat = more_than_half(lead, self.me, lead.beat, |other| other.beat);
+        let is_sure = |write: &Unsettled| write.last <= settled && write.beat <= beat;
         let mut done = Vec::new();
-        while lead.writes.front().is_some_and(|write| write.last <= index) {
+        while lead.writes.front().is_some_and(is_sure) {
             let write = lead.writes.pop_front().unwrap();
             lead.unsettled_bytes -= write.bytes;
+            lead.got_on = now;
             done.push(write);
         }
-        for Unsettled {
-            asker, first, last, ..
-        } in done
-        {
-            let numbers = first..=last;
-            let answers = numbers.map(|index| Answer::Ok(self.journal.writes_up_to(index)));
-            let answers = Reply::Answers(answers.collect());
-            self.answer(asker, answers);
+        for write in done {
+            let numbers = write.first..=write.last;
+            let oks = numbers.map(|index| Answer::Ok(self.journal.writes_up_to(index)));
+            let mut answers: Vec<Answer> = oks.collect();
+            if !write.no.is_empty() {
+                let mut oks = answers.into_iter();
+                let mut no = write.no.iter().peekable();
+                let lines = 0..(oks.len() + no.len()) as u32;
+                let answer = |line| {
+                    no.next_if_eq(&&line)
+                        .map_or_else(|| oks.next(), |_| Some(Answer::No))
+                };
+                answers = lines.filter_map(answer).collect();
+            }
+            self.answer(write.asker, Reply::Answers(answers));
         }
     }
 
@@ -1580,7 +1675,7 @@ impl<F: Folder> Member<F> {
         for ask in ready {
             let (mut answers, mut bytes) = (Vec::new(), 0);
             for op in &ask.ops {
-                let (Op::Get(key) | Op::Del(key) | Op::Put(key, _)) = op;
+                let (Op::Get(key) | Op::Del(key) | Op::Put(key, _) | Op::Swap(key, ..)) = op;
                 let value = self.journal.get(key)?;
                 bytes += value.iter().map(Vec::len).sum::<usize>();
                 answers.push(value.map_or(Answer::Missing, Answer::Value));

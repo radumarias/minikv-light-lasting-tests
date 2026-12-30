@@ -223,6 +223,12 @@ impl Place {
         (self.at, self.check_before)
     }
 
+    /// Could it be this key with this value, going by its length?
+    pub fn fits(&self, key: &[u8], value: &[u8]) -> bool {
+        let until_len = if self.until.is_some() { 8 } else { 0 };
+        self.len as usize == 1 + 2 + 4 + until_len + key.len() + value.len() + CHECK_LEN
+    }
+
     pub fn has_ended(&self, now: Time) -> bool {
         self.until.is_some_and(|until| now >= until)
     }

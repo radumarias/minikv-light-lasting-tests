@@ -299,6 +299,32 @@ fn each_line_has_one_answer() {
         ("compact", "error"),
         ("scan", "error"),
         ("minikv node 1", "error"),
+        ("swap a 1 2", "no"),
+        ("swap a  2", "no"),
+        ("put a 1", "ok"),
+        ("swap a 2 3", "no"),
+        ("swap a 11 3", "no"),
+        ("swap a 1 b c  ttl 5", "ok"),
+        ("get a", "value b c  ttl 5"),
+        ("swap a b c", "no"),
+        ("swap a", "error"),
+        ("swap a 1", "error"),
+        ("swap", "error"),
+        ("swap  1 2", "error"),
+        ("put a 1", "ok"),
+        ("swap a 1 ", "ok"),
+        ("get a", "value "),
+        ("swap a  ", "ok"),
+        ("swap a   x", "ok"),
+        ("get a", "value  x"),
+        ("swap a  x", "no"),
+        ("put a 1", "ok"),
+        ("swap a 1 2", "ok"),
+        ("swap a 1 3", "no"),
+        ("swap a 2 4", "ok"),
+        ("del a", "ok"),
+        ("swap a 4 5", "no"),
+        ("get a", "none"),
         ("get \u{e4}\u{0}", "none"),
     ]
     .map(|(line, answer)| (line.to_string(), answer))
@@ -310,6 +336,15 @@ fn each_line_has_one_answer() {
     lines.push((format!("put {long_key} {longest}v"), "error"));
     lines.push((format!("put b {longest}{longest}{longest}"), "error"));
     lines.push(("get b".into(), "none"));
+    // The longest right line.
+    let (one, other) = ("1".repeat(1_000_000), "2".repeat(1_000_000));
+    lines.push((format!("put {long_key} {one}"), "ok"));
+    lines.push((format!("swap {long_key} {other} {one}"), "no"));
+    lines.push((format!("swap {long_key} {one} {other}"), "ok"));
+    lines.push((format!("swap {long_key} {other}2 {one}"), "error"));
+    lines.push((format!("swap {long_key} {other} {one}1"), "error"));
+    lines.push((format!("swap {long_key}k 1 2"), "error"));
+    lines.push((format!("swap {long_key} {other} {longest}"), "ok"));
 
     // One after the other on each node, and all together without waiting.
     for node in 0..3 {
@@ -333,10 +368,81 @@ fn each_line_has_one_answer() {
                 let number = answer.strip_prefix("ok ").map(|n| n.parse::<u64>());
                 assert!(matches!(number, Some(Ok(1..))), "{line}: {answer}");
             }
-            "error" => assert!(answer.starts_with("error"), "{line}: {answer}"),
-            _ => assert_eq!(answer, expected, "{line}"),
+            "error" => assert!(answer.starts_with("error"), "{line}: {answer:.50}"),
+            _ => assert!(answer == expected, "{line}: {answer:.50}"),
         }
     }
+}
+
+/// Everybody counts one up with `swap`, while nodes are killed and frozen. Each step has one winner, so the
+/// counter shows how often somebody won, whether they heard of it or not.
+#[test]
+fn only_one_swap_wins_whatever_happens() {
+    let mut group = started(3);
+    group.insist(&[0, 1, 2], "put n 0");
+    let stop = AtomicBool::new(false);
+    let addresses = group.addresses.clone();
+    let winners: Mutex<BTreeMap<u64, String>> = Mutex::default();
+    let unsure = AtomicU64::new(0);
+    thread::scope(|scope| {
+        for i in 0..10usize {
+            let (stop, addresses, winners, unsure) = (&stop, &addresses, &winners, &unsure);
+            scope.spawn(move || {
+                let mut turn = i;
+                while !stop.load(SeqCst) {
+                    turn += 1;
+                    let Some(mut client) = Client::to(&addresses[turn % 3]) else {
+                        continue;
+                    };
+                    let time = Some(Duration::from_secs(6));
+                    client.stream.set_read_timeout(time).unwrap();
+                    while let Some(value) = client.ask("get n").filter(|a| a != "retry") {
+                        let n: u64 = value.strip_prefix("value ").unwrap().parse().unwrap();
+                        let answer = client.ask(&format!("swap n {n} {}", n + 1));
+                        match answer.as_deref() {
+                            Some("no") => {}
+                            None | Some("retry") => {
+                                unsure.fetch_add(1, SeqCst);
+                                break;
+                            }
+                            Some(ok) => {
+                                assert!(ok.starts_with("ok "), "{ok}");
+                                let before = winners.lock().unwrap().insert(n + 1, ok.into());
+                                assert_eq!(before, None, "two won {}", n + 1);
+                            }
+                        }
+                        if stop.load(SeqCst) {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+        for round in 0..6 {
+            sleep(Duration::from_millis(400));
+            let node = round % 3;
+            if round == 2 {
+                group.signal(node, "-STOP");
+                sleep(Duration::from_millis(2500));
+                group.signal(node, "-CONT");
+            } else {
+                group.kill(node);
+                sleep(Duration::from_millis(100 * round as u64));
+                group.start(node);
+            }
+            group.insist(&[(node + 1) % 3, (node + 2) % 3], "get n");
+        }
+        stop.store(true, SeqCst);
+    });
+    let winners = winners.into_inner().unwrap();
+    let last = group.insist(&[0, 1, 2], "get n");
+    let last: u64 = last.strip_prefix("value ").unwrap().parse().unwrap();
+    let heard = winners.len() as u64;
+    assert!(heard > 100, "too little happened: {heard}");
+    assert!((heard..=heard + unsure.load(SeqCst)).contains(&last));
+    // The numbers of the writes go up like the counter.
+    let numbers = winners.values().map(|ok| ok[3..].parse::<u64>().unwrap());
+    assert!(numbers.is_sorted_by(|a, b| a < b));
 }
 
 #[test]
@@ -698,7 +804,9 @@ fn the_folder_belongs_to_the_node() {
             "{said}"
         );
     };
-    let writers: [&[&str]; 7] = [
+    let writers: [&[&str]; 9] = [
+        &["swap", "milk", "2", "3"],
+        &["swap", "milk", "1", "3"],
         &["put", "a", "1"],
         &["put", "a", "1", "ttl", "5"],
         &["del", "milk"],

@@ -57,12 +57,22 @@ pub enum What {
 }
 
 impl What {
-    /// `None` for a `get`.
+    /// `None` for a `get`. For a `swap`, this is what it does if the old value is right.
     pub fn of(op: Op) -> Option<What> {
         match op {
-            Op::Put(key, value) => Some(What::Put(key, value)),
+            Op::Put(key, value) | Op::Swap(key, _, value) => Some(What::Put(key, value)),
             Op::Del(key) => Some(What::Del(key)),
             Op::Get(_) => None,
+        }
+    }
+}
+
+impl What {
+    /// Of the key that it changes.
+    pub fn key(&self) -> Option<&[u8]> {
+        match self {
+            What::Start(_) => None,
+            What::Put(key, _) | What::Del(key) => Some(key),
         }
     }
 }
@@ -663,6 +673,32 @@ impl<F: Folder> Journal<F> {
         place
             .map(|place| value_at::<F>(&self.log.file, key, *place))
             .transpose()
+    }
+
+    /// The keys of the entries that aren't settled yet, each with the number of its entry.
+    pub fn unsettled_keys(&self) -> impl Iterator<Item = (u64, &[u8])> {
+        let waiting = (self.memory.settled + 1..).zip(&self.memory.waiting);
+        waiting.filter_map(|(index, change)| Some((index, &change.as_ref()?.0[..])))
+    }
+
+    /// Does this key have this value? That is what the entry `index` says, if it isn't settled yet, or else
+    /// what is settled.
+    pub fn is_value(&self, key: &[u8], index: Option<u64>, value: &[u8]) -> Result<bool> {
+        let memory = &self.memory;
+        let place = match index.and_then(|index| index.checked_sub(memory.settled + 1)) {
+            Some(behind) => memory
+                .waiting
+                .get(behind as usize)
+                .and_then(|change| change.as_ref()?.1),
+            None => memory.places.get(key).copied(),
+        };
+        match place {
+            // Most values that are different don't even have the same length.
+            Some(place) if place.fits(key, value) => {
+                Ok(value_at::<F>(&self.log.file, key, place)? == value)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// The settled keys and values.

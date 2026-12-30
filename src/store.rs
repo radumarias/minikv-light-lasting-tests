@@ -99,6 +99,30 @@ pub fn get<F: Folder>(folder: &F, key: &[u8]) -> Result<Option<Vec<u8>>> {
     Ok(found.and_then(|(value, place)| (!place.has_ended(now)).then_some(value)))
 }
 
+/// Stores `new` under the key, but only if its value is `old` now. Says the number of this write, or `None`
+/// if nothing was changed. Needs the lock for itself, so that nobody comes in between.
+pub fn swap<F: Folder>(folder: &F, key: &[u8], old: &[u8], new: &[u8]) -> Result<Option<u64>> {
+    let Some(file) = open_data(folder, true)? else {
+        return Ok(None);
+    };
+    let mut newest = None;
+    let (checked, sizes) = check_and_measure(folder, &file, &mut |change| {
+        if change.key == key {
+            newest = (change.value == Some(old)).then_some(change.place);
+        }
+    })?;
+    if newest.is_none_or(|place| place.has_ended(folder.now())) {
+        // Like the answer of a `get`, a no must still be right after the power fails.
+        make_safe(&file)?;
+        return Ok(None);
+    }
+    let mut writer = Writer::of_file(folder, file, checked, sizes)?;
+    let mut batch = Batch::default();
+    batch.put(key, new, None);
+    writer.write(&batch)?;
+    Ok(Some(writer.writes()))
+}
+
 /// The whole store as it was at one moment. What it points at never changes any more: writers only add
 /// to the file behind it, and `compact` makes a new file while this one stays open here.
 pub struct Listing<F> {
@@ -149,11 +173,16 @@ fn make_safe<D: DataFile>(file: &D) -> Result<()> {
     }
 }
 
-/// The sizes come along if they may be needed.
-fn check_and_measure<F: Folder>(folder: &F, file: &F::File) -> Result<(Checked, Option<Sizes>)> {
+/// Hands every change to `visit`. The sizes come along if they may be needed.
+fn check_and_measure<F: Folder>(
+    folder: &F,
+    file: &F::File,
+    visit: &mut dyn FnMut(&Change<'_>),
+) -> Result<(Checked, Option<Sizes>)> {
     let big = file.size().doing("reading the store")? > folder.small_file();
     let mut sizes = big.then(Sizes::default);
     let checked = format::check(file, NAME, &mut |change| {
+        visit(&change);
         if let Some(sizes) = &mut sizes {
             sizes.add_change(change);
         }
@@ -344,7 +373,16 @@ impl<'f, F: Folder> Writer<'f, F> {
             Some(file) => file,
             None => make_file(folder, &STORE, None, 0, &mut |_| Ok(()))?.0,
         };
-        let (checked, sizes) = check_and_measure(folder, &file)?;
+        let (checked, sizes) = check_and_measure(folder, &file, &mut |_| {})?;
+        Self::of_file(folder, file, checked, sizes)
+    }
+
+    fn of_file(
+        folder: &'f F,
+        file: F::File,
+        checked: Checked,
+        sizes: Option<Sizes>,
+    ) -> Result<Self> {
         clean_up(folder);
         if !folder.exists(NOTE).doing("opening the store")? {
             finish_making(folder, NOTE_TEXT).doing("making the store")?;
@@ -367,7 +405,7 @@ impl<'f, F: Folder> Writer<'f, F> {
         if !self.nothing_changed().doing("reading the store")? {
             let file = open_data(self.folder, true)?
                 .ok_or_else(|| Error::Damaged(format!("the file {DATA} is missing")))?;
-            let (checked, sizes) = check_and_measure(self.folder, &file)?;
+            let (checked, sizes) = check_and_measure(self.folder, &file, &mut |_| {})?;
             self.log = Log::new(file, checked);
             self.sizes = sizes;
             self.try_again_at = 0;

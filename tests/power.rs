@@ -45,6 +45,8 @@ fn act() -> impl Strategy<Value = Act> {
     ];
     prop_oneof![
         6 => changes().prop_map(Act::Write),
+        3 => (a_key(), prop::option::weighted(0.2, a_value()), a_value())
+            .prop_map(|(key, old, new)| Act::If { key, old, new }),
         2 => Just(Act::Compact),
         1 => Just(Act::Reopen),
         2 => Just(Act::Swap),
@@ -67,6 +69,7 @@ fn everything_says_damaged(sim: &Sim) -> bool {
         store::get(sim, b"a").map(|_| ()),
         store::get(sim, b"no such key").map(|_| ()),
         store::list(sim).map(|_| ()),
+        store::swap(sim, b"a", b"no such value", b"1").map(|_| ()),
         Writer::open(sim).and_then(|mut w| w.write(&batch)),
         Writer::open(sim).and_then(|mut w| w.compact()),
     ];
@@ -245,6 +248,11 @@ fn every_moment_to_stop() {
         Act::Clock(1000),
         Act::Compact,
         write("a", "3"),
+        Act::If {
+            key: "a".into(),
+            old: Some("3".into()),
+            new: "5".into(),
+        },
         // Not counted: here, all is well again.
         write("c", "4"),
     ];
@@ -331,6 +339,29 @@ fn a_waiting_writer_keeps_what_a_stopped_one_left() {
             run(&Sim::default(), &acts, part as u64);
         }
     }
+}
+
+/// The change that made it a `no` was never answered with `ok`, but now it has to stay.
+#[test]
+fn a_no_stays_right_when_the_power_fails() {
+    let mut no = 0;
+    for after in 0..8 {
+        for seed in 0..50 {
+            let (sim, _) = small_store();
+            let mut batch = store::Batch::default();
+            batch.put(b"a", b"new", None);
+            let mut writer = Writer::open(&sim).unwrap();
+            sim.trouble(after, Trouble::Stop, seed);
+            let _ = writer.write(&batch);
+            sim.restart();
+            let done = store::swap(&sim, b"a", &[0; 9], b"mine").unwrap();
+            sim.power_cut(&mut Dice::new(seed as u64));
+            let expected = if done.is_some() { b"mine" } else { &b"new"[..] };
+            assert_eq!(store::get(&sim, b"a").unwrap().unwrap(), expected);
+            no += done.is_none() as usize;
+        }
+    }
+    assert!((50..350).contains(&no), "{no}");
 }
 
 #[test]

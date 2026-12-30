@@ -13,6 +13,11 @@ fn simple(line: &[u8]) -> Option<Op> {
     match &words[..] {
         [b"get", key] if right(key) => Some(Op::Get(key.to_vec())),
         [b"del", key] if right(key) => Some(Op::Del(key.to_vec())),
+        [b"swap", key, old, new @ ..] if right(key) && !new.is_empty() => {
+            let new = new.join(&b' ');
+            let right = old.len() <= 1_000_000 && new.len() <= 1_000_000;
+            right.then(|| Op::Swap(key.to_vec(), old.to_vec(), new))
+        }
         [b"put", key, value @ ..] if right(key) && !value.is_empty() => {
             if let [_, .., b"ttl", digits] = value {
                 if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) {

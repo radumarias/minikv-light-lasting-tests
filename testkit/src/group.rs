@@ -646,16 +646,27 @@ impl Group {
             GroupAct::Run(time) => self.run(*time as u64),
             GroupAct::Ask { node, ops } => {
                 let gets = ops.first().is_some_and(|(_, what)| *what >= 6);
-                let ops = ops.iter().enumerate().map(|(i, (key, what))| {
+                let mut asked: Vec<Op> = Vec::new();
+                for (i, (key, what)) in ops.iter().enumerate() {
                     let key = vec![b'a' + key % 3];
-                    match what {
+                    // Each value is there only once.
+                    let new = format!("{}.{i}", self.history.all.len()).into();
+                    asked.push(match what {
                         _ if gets => Op::Get(key),
                         0 => Op::Del(key),
-                        // Each value is there only once.
-                        _ => Op::Put(key, format!("{}.{i}", self.history.all.len()).into()),
-                    }
-                });
-                let ops: Vec<Op> = ops.collect();
+                        1..=3 => Op::Put(key, new),
+                        _ => {
+                            // What somebody heard last, or what was asked last and may not be there yet.
+                            let before = asked.iter().rev().find_map(|op| new_value(op, &key));
+                            let old = match what % 2 {
+                                0 => self.history.newest(&key, true),
+                                _ => before.or_else(|| self.history.newest(&key, false)),
+                            };
+                            Op::Swap(key, old.unwrap_or_default(), new)
+                        }
+                    });
+                }
+                let ops = asked;
                 if !ops.is_empty() {
                     self.ask(node % count, ops);
                 }
@@ -787,14 +798,40 @@ impl Group {
     }
 }
 
+/// What this key is after the op, if that is said there.
+fn new_value(op: &Op, key: &[u8]) -> Option<Vec<u8>> {
+    match op {
+        Op::Put(there, value) | Op::Swap(there, _, value) if there == key => Some(value.clone()),
+        _ => None,
+    }
+}
+
 impl History {
+    /// The value of this key in the last line that says one: only in one that was answered, or in any.
+    fn newest(&self, key: &[u8], heard: bool) -> Option<Vec<u8>> {
+        self.all.iter().rev().find_map(|asked| {
+            let answers = match &asked.heard {
+                Some((_, Reply::Answers(answers))) => &answers[..],
+                _ if heard => return None,
+                _ => &[],
+            };
+            let ops = asked.ops.iter().enumerate().rev();
+            let mut values = ops.filter_map(|(i, op)| match (op, answers.get(i)) {
+                (Op::Get(there), Some(Answer::Value(value))) if there == key => Some(value.clone()),
+                (_, Some(Answer::No)) => None,
+                (op, _) => new_value(op, key),
+            });
+            values.next()
+        })
+    }
+
     /// Do all answers fit this one order of all writes?
     pub fn check(&self, list: &[(Vec<u8>, Option<Vec<u8>>)]) {
         // Where in the list is each write? Its value says that if it was asked only once. Otherwise only
         // the answer does.
         let mut times: BTreeMap<&[u8], usize> = BTreeMap::new();
         for op in self.all.iter().flat_map(|asked| &asked.ops) {
-            if let Op::Put(_, value) = op {
+            if let Op::Put(_, value) | Op::Swap(_, _, value) = op {
                 *times.entry(value).or_default() += 1;
             }
         }
@@ -804,25 +841,51 @@ impl History {
                 assert!(places.insert(value, i + 1).is_none(), "done twice");
             }
         }
+        // The places that change each key, and what it is from then on.
+        type Places<'l> = Vec<(usize, Option<&'l [u8]>)>;
+        let mut changes: BTreeMap<&[u8], Places<'_>> = BTreeMap::new();
+        for (i, (key, value)) in list.iter().enumerate() {
+            let changes = changes.entry(key).or_default();
+            changes.push((i + 1, value.as_deref()));
+        }
+        let changes = |key: &[u8]| changes.get(key).map_or(&[][..], |changes| changes);
+        let value_at = |key: &[u8], place: usize| {
+            let until = changes(key).iter().take_while(|(at, _)| *at <= place);
+            until.last().and_then(|(_, value)| *value)
+        };
         // For each write: when it was asked and heard of, and its place.
         let mut writes = Vec::new();
         for asked in self.all.iter().filter(|asked| !asked.ops[0].is_get()) {
             let heard = asked.heard.as_ref();
             for (i, op) in asked.ops.iter().enumerate() {
                 let mut place = match op {
-                    Op::Put(_, value) => places.get(&value[..]).copied(),
+                    Op::Put(_, value) | Op::Swap(_, _, value) => places.get(&value[..]).copied(),
                     _ => None,
                 };
                 if let Some((_, Reply::Answers(answers))) = heard {
-                    let Answer::Ok(number) = answers[i] else {
-                        panic!("a write gets ok, not {:?}", answers[i]);
-                    };
-                    let expected = match op {
-                        Op::Put(key, value) => (key.clone(), Some(value.clone())),
-                        Op::Del(key) | Op::Get(key) => (key.clone(), None),
-                    };
-                    assert_eq!(list[number as usize - 1], expected, "ok {number}");
-                    place = Some(number as usize);
+                    match (op, &answers[i]) {
+                        (_, Answer::Ok(number)) => {
+                            let expected = match op {
+                                Op::Put(key, value) | Op::Swap(key, _, value) => {
+                                    (key.clone(), Some(value.clone()))
+                                }
+                                Op::Del(key) | Op::Get(key) => (key.clone(), None),
+                            };
+                            let number = *number as usize;
+                            assert_eq!(list[number - 1], expected, "ok {number}");
+                            place = Some(number);
+                        }
+                        (Op::Swap(..), Answer::No) => assert_eq!(place, None, "{op:?} was a no"),
+                        (_, answer) => panic!("{op:?} got {answer:?}"),
+                    }
+                }
+                if let (Op::Swap(key, old, _), Some(place)) = (op, place) {
+                    // Also if nobody heard of it.
+                    assert_eq!(
+                        value_at(key, place - 1),
+                        Some(&old[..]),
+                        "{op:?} at {place}"
+                    );
                 }
                 if let Some((_, Reply::Refused)) = heard {
                     assert_eq!(place, None, "{op:?} was refused");
@@ -867,15 +930,44 @@ impl History {
                 }
             }
         }
-        for get in self.all.iter().filter(|a| a.ops[0].is_get()) {
+        for get in &self.all {
             let Some((heard, Reply::Answers(answers))) = &get.heard else {
                 continue;
             };
+            if !get.ops[0].is_get() && !answers.contains(&Answer::No) {
+                continue;
+            }
             let before = known.iter().filter(|(at, _)| *at < get.asked);
             let from = before.map(|(_, place)| *place).max().unwrap_or(0);
             let after = writes.iter().filter(|(asked, ..)| asked > heard);
             let to = after.map(|(.., place)| *place).min().unwrap_or(usize::MAX);
             let to = to.min(list.len() + 1);
+            if !get.ops[0].is_get() {
+                // At the place of each `no` the value was another one, and the lines keep their order.
+                let mut from = from;
+                for (i, (op, answer)) in get.ops.iter().zip(answers).enumerate() {
+                    match (op, answer) {
+                        (_, Answer::Ok(number)) => from = from.max(*number as usize),
+                        (Op::Swap(key, old, _), _) => {
+                            let next = answers[i..].iter().find_map(|answer| match answer {
+                                Answer::Ok(number) => Some(*number as usize),
+                                _ => None,
+                            });
+                            let to = to.min(next.unwrap_or(usize::MAX));
+                            let old = Some(&old[..]);
+                            if value_at(key, from) == old {
+                                let mut later = changes(key).iter().filter(|(at, _)| *at > from);
+                                let other = later.find(|(_, value)| *value != old);
+                                from = other.map_or(usize::MAX, |(at, _)| *at);
+                            }
+                            assert!(from < to, "{op:?} got no, but nobody was faster");
+                        }
+                        _ => unreachable!("checked above"),
+                    }
+                }
+                known.push((*heard, from));
+                continue;
+            }
             let mut there: BTreeMap<&[u8], &[u8]> = BTreeMap::new();
             let mut change = |place: usize| {
                 let (key, value) = &list[place - 1];
@@ -892,11 +984,11 @@ impl History {
             let mut place = from;
             let fits = |there: &BTreeMap<&[u8], &[u8]>| {
                 get.ops.iter().zip(answers).all(|(op, answer)| {
-                    let (Op::Get(key) | Op::Del(key) | Op::Put(key, _)) = op;
+                    let (Op::Get(key) | Op::Del(key) | Op::Put(key, _) | Op::Swap(key, ..)) = op;
                     match answer {
                         Answer::Value(value) => there.get(&key[..]) == Some(&&value[..]),
                         Answer::Missing => !there.contains_key(&key[..]),
-                        Answer::Ok(_) => false,
+                        Answer::Ok(_) | Answer::No => false,
                     }
                 })
             };

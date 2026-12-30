@@ -606,6 +606,13 @@ pub enum To {
 pub enum Act {
     /// Changes that are written together.
     Write(Vec<(Vec<u8>, To)>),
+    /// Another program puts the new value in place of the old one, if that is the value now. Without an old
+    /// one, it takes what was stored last, also if that has ended.
+    If {
+        key: Vec<u8>,
+        old: Option<Vec<u8>>,
+        new: Vec<u8>,
+    },
     Compact,
     /// Time goes by, or somebody sets the clock, back too: so many milliseconds.
     Clock(i64),
@@ -691,6 +698,19 @@ pub fn run(sim: &Sim, acts: &[Act], seed: u64) -> Model {
                     Ok(())
                 })
             }
+            Act::If { key, old, new } => {
+                let last = || after.pairs.get(key).map(|(value, _)| value.clone());
+                let old = &old.clone().or_else(last).unwrap_or_default();
+                let is_old = after.pairs_at(sim.now()).get(key) == Some(old);
+                if is_old {
+                    after.put(key, new, None);
+                }
+                let (file, number) = (sim.data_file(), is_old.then_some(after.writes));
+                store::swap(sim, key, old, new).map(|done| {
+                    assert_eq!(done, number, "swap {old:?}");
+                    by_itself = sim.data_file() != file;
+                })
+            }
             Act::Compact => {
                 after.compact(sim.now());
                 opened(sim, &mut writer).and_then(|w| w.compact())
@@ -698,7 +718,11 @@ pub fn run(sim: &Sim, acts: &[Act], seed: u64) -> Model {
         };
         let failed = match done {
             Ok(()) => {
-                if matches!(act, Act::Write(_) | Act::Compact) {
+                if matches!(act, Act::If { .. }) && after.writes == model.writes {
+                    // What it relied on is safe, and nothing was changed.
+                    assert!(!sim.bytes_wait() && !by_itself);
+                    assert_eq!(after, model);
+                } else if matches!(act, Act::Write(_) | Act::Compact | Act::If { .. }) {
                     assert!(!sim.bytes_wait(), "it says ok, but not all is safe");
                     assert!(by_itself || !sim.name_waits(), "the name isn't safe");
                     older = None;
@@ -706,7 +730,9 @@ pub fn run(sim: &Sim, acts: &[Act], seed: u64) -> Model {
                         older = sim.name_waits().then(|| after.clone());
                         after.compact(sim.now());
                     }
-                    assert_eq!(writer.as_ref().unwrap().writes(), after.writes);
+                    if !matches!(act, Act::If { .. }) {
+                        assert_eq!(writer.as_ref().unwrap().writes(), after.writes);
+                    }
                     let nothing = matches!(act, Act::Write(changes) if changes.is_empty());
                     if !nothing && !sim.had_trouble() {
                         after.check_size(sim);
