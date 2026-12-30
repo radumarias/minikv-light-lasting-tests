@@ -69,7 +69,7 @@ fn list_of_node<F: Folder>(folder: &F) -> Result<Option<Listing<F::File>>> {
         let what = "the node of this folder is running: ask it, or stop it first";
         return Err(Error::Refused(what.into()));
     }
-    let mut places = journal::settled_places::<F>(&file)?;
+    let (mut places, writes) = journal::settled_places::<F>(&file)?;
     make_safe(&file)?;
     // The nodes agree on one end for each key. This one doesn't run, so only our clock can tell.
     leave_out_ended(&mut places, folder.now());
@@ -78,6 +78,7 @@ fn list_of_node<F: Folder>(folder: &F) -> Result<Option<Listing<F::File>>> {
     let value_at = journal::value_at::<F>;
     Ok(Some(Listing {
         file,
+        writes,
         places,
         value_at,
     }))
@@ -131,6 +132,8 @@ pub fn swap<F: Folder>(folder: &F, key: &[u8], old: &[u8], new: &[u8]) -> Result
 /// to the file behind it, and `compact` makes a new file while this one stays open here.
 pub struct Listing<F> {
     file: F,
+    /// The number of the last write.
+    writes: u64,
     places: BTreeMap<Vec<u8>, Place>,
     /// The way to read one of them.
     value_at: fn(&F, &[u8], Place) -> Result<Vec<u8>>,
@@ -144,12 +147,13 @@ pub fn list<F: Folder>(folder: &F) -> Result<Option<Listing<F::File>>> {
     let Some(file) = open_data(folder, false)? else {
         return Ok(None);
     };
-    let (_, mut places) = check_and_list(&file)?;
+    let (checked, mut places) = check_and_list(&file)?;
     make_safe(&file)?;
     leave_out_ended(&mut places, folder.now());
     let value_at = format::value_at;
     Ok(Some(Listing {
         file,
+        writes: checked.state.writes,
         places,
         value_at,
     }))
@@ -162,6 +166,34 @@ impl<F: DataFile> Listing<F> {
             take(key, &(self.value_at)(&self.file, key, *place)?)?;
         }
         Ok(())
+    }
+
+    pub fn file(&self) -> &F {
+        &self.file
+    }
+
+    pub fn writes(&self) -> u64 {
+        self.writes
+    }
+
+    /// Makes a store with the same content in a folder where nothing is. Needs no lock. As long as the data
+    /// file isn't whole and safe, the store there is one whose data file is missing.
+    pub fn write_copy(&self, to: &impl Folder) -> Result<()> {
+        const DOING: &str = "making the copy, so there is none";
+        write_note(to, NOTE_TEXT)
+            .and_then(|()| to.sync())
+            .doing(DOING)?;
+        make_file(to, &STORE, None, self.writes, &mut |add| {
+            for (key, place) in &self.places {
+                add(key, &(self.value_at)(&self.file, key, *place)?, place.until)?;
+            }
+            Ok(())
+        })
+        .map_err(|e| match e {
+            Error::Io(_, e) => Error::Io(DOING.into(), e),
+            e => e,
+        })?;
+        to.sync().doing(DOING)
     }
 }
 
@@ -668,8 +700,12 @@ fn fill_new_file<F: Folder>(
 pub fn finish_making<F: Folder>(folder: &F, text: &[u8]) -> std::io::Result<()> {
     folder.sync()?;
     folder.sync_parents()?;
+    write_note(folder, text)?;
+    folder.sync()
+}
+
+fn write_note<F: Folder>(folder: &F, text: &[u8]) -> std::io::Result<()> {
     let note = folder.create(NOTE, None)?;
     note.write_at(text, 0)?;
-    note.sync()?;
-    folder.sync()
+    note.sync()
 }

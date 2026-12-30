@@ -923,6 +923,8 @@ fn the_folder_belongs_to_the_node() {
             "{said}"
         );
     };
+    let copy = group.dir(0).with_file_name("copy");
+    let copy = copy.to_str().unwrap();
     let writers: [&[&str]; 10] = [
         &["swap", "milk", "2", "3"],
         &["swap", "milk", "1", "3"],
@@ -939,6 +941,7 @@ fn the_folder_belongs_to_the_node() {
     writers[..7].iter().for_each(|args| refused(&group, args));
     refused(&group, &["get", "milk"]);
     refused(&group, &["scan"]);
+    refused(&group, &["backup", copy]);
     sleep(Duration::from_millis(1500));
     (0..3).for_each(|node| group.kill(node));
     let before = fs::read(group.dir(0).join("minikv.node")).unwrap();
@@ -947,6 +950,14 @@ fn the_folder_belongs_to_the_node() {
     assert_eq!(group.run(0, &["get", "milk"]), quiet("2\n"));
     assert_eq!(group.run(0, &["scan"]), quiet("bread\t1\nmilk\t2\n"));
     assert_eq!(group.run(0, &["get", "x"]).0, Some(1));
+    // The copy is an ordinary store.
+    assert_eq!(group.run(0, &["backup", copy]), quiet("ok 2\n"));
+    let of_copy = |args: &[&str]| {
+        let output = Command::new(PROGRAM).arg(copy).args(args).output().unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(of_copy(&["scan"]), "bread\t1\nmilk\t2\n");
+    assert_eq!(of_copy(&["put", "eggs", "6"]), "ok 3\n");
 
     // Another place or another list than before.
     let list = group.list();

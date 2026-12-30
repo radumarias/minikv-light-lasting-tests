@@ -4,7 +4,7 @@ use minikv::error::Error;
 use minikv::node::journal::{Journal, FILE};
 use minikv::store;
 use minikv_testkit::journal::{run, JournalAct};
-use minikv_testkit::{Sim, Trouble};
+use minikv_testkit::{Seen, Sim, Trouble};
 use proptest::prelude::*;
 
 fn act() -> impl Strategy<Value = JournalAct> {
@@ -39,7 +39,20 @@ proptest! {
 
     #[test]
     fn what_was_written_stays(acts in prop::collection::vec(act(), 1..30), seed in any::<u64>()) {
-        run(&Sim::default(), &acts, seed);
+        let sim = Sim::default();
+        let kept = run(&sim, &acts, seed);
+        // A copy is an ordinary store with what this node knows.
+        // All that ends does so later.
+        let copy = Sim::default();
+        copy.set_clock(0);
+        sim.set_clock(0);
+        let list = store::list(&sim).unwrap().unwrap();
+        list.write_copy(&copy).unwrap();
+        let seen = Seen::read(&copy).unwrap();
+        prop_assert_eq!(seen.pairs, kept.pairs());
+        let journal = Journal::open(sim, || unreachable!()).unwrap();
+        prop_assert_eq!(seen.writes, journal.writes_up_to(journal.settled()));
+        prop_assert_eq!(list.writes(), seen.writes);
     }
 
     #[test]

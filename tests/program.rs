@@ -758,6 +758,305 @@ fn repair_on_a_full_disk() {
     assert_eq!(repair(&shop).1, "ok 7\n");
 }
 
+/// A store and the place for its copy, which is in a folder of its own.
+fn shop_and_copy() -> (Shop, Shop) {
+    let (shop, mut copy) = (shop(), shop());
+    fs::create_dir(&copy.dir).unwrap();
+    copy.dir = copy.dir.join("monday");
+    (shop, copy)
+}
+
+fn backup(shop: &Shop, copy: &Shop) -> (i32, String) {
+    let (code, out) = shop.run(&[b"backup", copy.dir.as_os_str().as_bytes()]);
+    (code, String::from_utf8(out).unwrap())
+}
+
+fn all_files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let files = fs::read_dir(dir).unwrap().map(|f| f.unwrap().path());
+    files
+        .map(|path| (path.clone(), fs::read(path).unwrap_or_default()))
+        .collect()
+}
+
+/// The user's example, and what happens to both afterwards.
+#[test]
+fn a_backup() {
+    let (shop, copy) = shop_and_copy();
+    for i in 1..=8 {
+        shop.say(&format!("put k{i} v{i}"));
+    }
+    shop.say("del k1");
+    shop.say("put k2 soon ttl 2");
+    let before = all_files(&shop.dir);
+    assert_eq!(backup(&shop, &copy), ok("ok 10\n"));
+    assert!(all_files(&shop.dir) == before);
+    assert_eq!(copy.say("get k3"), ok("v3\n"));
+    assert_eq!(copy.say("scan"), shop.say("scan"));
+    assert_eq!(names(&copy), ["minikv.data", "minikv.note"]);
+    // What isn't there any more isn't in the file either.
+    let bytes = fs::read(copy.data()).unwrap();
+    assert!(!bytes.windows(2).any(|w| w == b"v1") && bytes.windows(4).any(|w| w == b"soon"));
+
+    // Not once more to the same place, and not to other things that are there.
+    let first = all_files(&copy.dir);
+    assert_eq!(backup(&shop, &copy), (3, "".into()));
+    assert!(all_files(&copy.dir) == first);
+
+    // Two stores that know nothing of each other.
+    assert_eq!(copy.say("put k3 new"), ok("ok 11\n"));
+    assert_eq!(copy.say("repair"), ok("ok 11\n"));
+    assert_eq!(copy.say("compact"), ok("ok 11\n"));
+    assert_eq!(shop.say("get k3"), ok("v3\n"));
+    assert_eq!(shop.say("put k4 x"), ok("ok 11\n"));
+    assert_eq!(copy.say("get k4"), ok("v4\n"));
+    wait_for_change(&0, || copy.say("get k2").0);
+    wait_for_change(&0, || shop.say("get k2").0);
+    // A copy of the copy, and one of an empty store.
+    let mut second = shop_and_copy().1;
+    assert_eq!(backup(&copy, &second), ok("ok 11\n"));
+    assert_eq!(second.say("scan"), copy.say("scan"));
+    second.dir = second.dir.join("in/it");
+    assert_eq!(second.batch(b""), ok("ok 0\n"));
+    let third = shop_and_copy().1;
+    assert_eq!(backup(&second, &third), ok("ok 0\n"));
+    assert_eq!(third.say("put a 1"), ok("ok 1\n"));
+}
+
+#[test]
+fn where_no_backup_goes() {
+    let (shop, mut copy) = shop_and_copy();
+    let place = copy.dir.parent().unwrap().to_path_buf();
+    // From nothing, and from a folder without a store.
+    assert_eq!(backup(&shop, &copy), (3, "".into()));
+    fs::create_dir(&shop.dir).unwrap();
+    assert_eq!(backup(&shop, &copy), (3, "".into()));
+    assert_eq!(shop.say("backup"), (2, "".into()));
+    assert_eq!(shop.run(&[b"backup", b""]), (2, vec![]));
+
+    shop.say("put a one");
+    let store = all_files(&shop.dir);
+    let there = place.join("there");
+    // An empty folder, a file, a link to nowhere, and the store itself.
+    fs::create_dir(&there).unwrap();
+    fs::write(place.join("file"), "mine").unwrap();
+    std::os::unix::fs::symlink("nowhere", place.join("link")).unwrap();
+    std::os::unix::fs::symlink(&shop.dir, place.join("store")).unwrap();
+    let before = all_files(&place);
+    let targets = [
+        there.clone(),
+        there.join("."),
+        there.join(".."),
+        place.join("file"),
+        place.join("file/monday"),
+        place.join("link"),
+        place.join("store"),
+        place.join("store/monday"),
+        place.join("not/mounted"),
+        shop.dir.clone(),
+        shop.dir.join("monday"),
+        shop.dir.join("../shop/monday/"),
+        PathBuf::from("/"),
+    ];
+    for target in targets {
+        copy.dir = target;
+        assert_eq!(backup(&shop, &copy), (3, "".into()), "{:?}", copy.dir);
+        assert!(all_files(&place) == before && all_files(&shop.dir) == store);
+        assert_eq!(fs::read_dir(&there).unwrap().count(), 0);
+    }
+
+    // From a damaged store.
+    copy.dir = place.join("monday");
+    damage(&shop, "one");
+    assert_eq!(backup(&shop, &copy), (3, "".into()));
+    assert!(all_files(&place) == before);
+
+    // The longest name, and a place that is given from here.
+    let shop = shop_and_copy().0;
+    shop.say("put a 1");
+    let long = "x".repeat(255);
+    let mut command = shop.command(&[b"backup", long.as_bytes()]);
+    assert_eq!(answer(command.current_dir(&place).output().unwrap()).0, 0);
+    copy.dir = place.join(long);
+    assert_eq!(copy.say("get a"), ok("1\n"));
+}
+
+/// The copy is never more open than the store, and everybody who could use the store can use the copy.
+#[test]
+fn a_backup_keeps_the_rights() {
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let set = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for (above, folder, data, folder_of_copy, data_of_copy) in [
+        (0o755, 0o755, 0o644, 0o755, 0o644),
+        (0o755, 0o750, 0o640, 0o750, 0o640),
+        (0o755, 0o700, 0o600, 0o700, 0o600),
+        // Nobody else gets to the store, though its own rights are open.
+        (0o700, 0o755, 0o644, 0o700, 0o600),
+        // The copy can be used also if the store is only for reading.
+        (0o755, 0o555, 0o444, 0o755, 0o644),
+    ] {
+        let (shop, copy) = shop_and_copy();
+        shop.say("put a 1");
+        set(&shop.data(), data);
+        set(&shop.dir, folder);
+        set(shop.dir.parent().unwrap(), above);
+        assert_eq!(backup(&shop, &copy), ok("ok 1\n"));
+        assert_eq!(mode(&copy.dir), folder_of_copy, "{above:o} {folder:o}");
+        assert_eq!(mode(&copy.data()), data_of_copy, "{above:o} {data:o}");
+        set(&shop.dir, 0o755);
+    }
+}
+
+/// Is what is there under the name of the copy the whole copy, or nothing?
+fn is_whole_or_not_there(copy: &Shop, list: &str) -> bool {
+    if !copy.dir.exists() {
+        return false;
+    }
+    assert_eq!(copy.say("scan"), ok(list));
+    true
+}
+
+/// `backup` is killed at each of its calls to the system, or that call fails.
+#[test]
+fn a_backup_that_is_stopped() {
+    let (shop, copy) = shop_and_copy();
+    let place = copy.dir.parent().unwrap().to_path_buf();
+    shop.load(b"put a 1\nput b 2\ndel a\n");
+    let store = all_files(&shop.dir);
+    let calls =
+        "mkdir,openat,pwrite64,fsync,fdatasync,rename,ftruncate,fchmod,fchown,pread64,close";
+    let run = |how: &str, number: usize| {
+        let output = Command::new("strace")
+            .args(["-f", "-o", "/dev/null", "-e", &format!("trace={calls}")])
+            .args(["-e", &format!("inject={calls}:{how}:when={number}")])
+            .args([
+                Path::new(PROGRAM),
+                &shop.dir,
+                Path::new("backup"),
+                &copy.dir,
+            ])
+            .output();
+        output.ok().map(|o| (o.status.code(), o.stdout))
+    };
+    if run("error=EIO", 10_000).is_none_or(|(code, _)| code != Some(0)) {
+        eprintln!("strace doesn't work here, so a stopped backup was NOT tested");
+        return;
+    }
+    fs::remove_dir_all(&copy.dir).unwrap();
+    for how in ["signal=KILL", "error=ENOSPC", "error=EIO"] {
+        let (mut stopped, mut whole) = (0, 0);
+        for number in 1.. {
+            let (code, out) = run(how, number).unwrap();
+            let there = is_whole_or_not_there(&copy, "b\t2\n");
+            assert_eq!(code == Some(0), out == b"ok 3\n", "{how} {number}");
+            assert!(there || code != Some(0), "{how} {number}: ok, but no copy");
+            assert!(all_files(&shop.dir) == store);
+            let left = fs::read_dir(&place).unwrap().map(|f| f.unwrap().path());
+            for left in left.filter(|path| *path != copy.dir).collect::<Vec<_>>() {
+                assert!(how.contains("KILL"), "{how} {number} left {left:?}");
+                assert_eq!(left.file_name().unwrap(), "minikv-unfinished-1");
+                // No half copy looks like a good one there either.
+                let left = Shop {
+                    _temp: tempfile::tempdir().unwrap(),
+                    dir: left,
+                };
+                if !names(&left).is_empty() && names(&left) != ["minikv.data", "minikv.note"] {
+                    assert_eq!(left.say("scan"), (3, "".into()), "{how} {number}");
+                }
+                fs::remove_dir_all(&left.dir).unwrap();
+            }
+            (stopped, whole) = (stopped + !there as usize, whole + there as usize);
+            if there {
+                fs::remove_dir_all(&copy.dir).unwrap();
+            }
+            // Behind the last call, nothing happens any more.
+            if number > 100 && code == Some(0) {
+                break;
+            }
+        }
+        assert!(stopped > 15 && whole > 0, "{how}: {stopped} and {whole}");
+    }
+}
+
+/// Others go on with the store while a big copy is written, and nobody waits for it.
+#[test]
+fn a_backup_holds_nobody_up() {
+    let (shop, copy) = shop_and_copy();
+    let value = "x".repeat(1000);
+    let lines: String = (0..20_000)
+        .map(|i| format!("put key{i} {value}\n"))
+        .collect();
+    shop.load(lines.as_bytes());
+    let count = 20;
+    thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            for i in 1..=count {
+                assert_eq!(
+                    shop.say(&format!("put key{i} {i}")).1,
+                    format!("ok {}\n", 20_000 + i)
+                );
+                if i % 7 == 0 {
+                    assert_eq!(shop.say("compact").0, 0);
+                }
+            }
+        });
+        let mut copies = Vec::new();
+        for number in 0.. {
+            let there = Shop {
+                _temp: tempfile::tempdir().unwrap(),
+                dir: copy.dir.with_file_name(format!("copy{number}")),
+            };
+            let (code, out) = backup(&shop, &there);
+            assert_eq!(code, 0);
+            let last: usize = out.trim_start_matches("ok ").trim().parse().unwrap();
+            copies.push((there, last - 20_000));
+            if writer.is_finished() {
+                break;
+            }
+        }
+        for (copy, last) in copies {
+            // Exactly the first ones are there.
+            let new = |i: usize| copy.say(&format!("get key{i}")).1.len() < 10;
+            assert!(last == 0 || new(last));
+            assert!(last == count || !new(last + 1));
+        }
+    });
+    assert_eq!(shop.say("get key20"), ok("20\n"));
+}
+
+/// Only one of two can have the name.
+#[test]
+fn two_backups_to_one_place() {
+    let (shop, copy) = shop_and_copy();
+    shop.say("put a 1");
+    for _ in 0..20 {
+        let done: Vec<i32> = thread::scope(|scope| {
+            let all: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| backup(&shop, &copy).0))
+                .collect();
+            all.into_iter().map(|one| one.join().unwrap()).collect()
+        });
+        assert_eq!(
+            done.iter().filter(|code| **code == 0).count(),
+            1,
+            "{done:?}"
+        );
+        assert_eq!(copy.say("get a"), ok("1\n"));
+        assert_eq!(fs::read_dir(copy.dir.parent().unwrap()).unwrap().count(), 1);
+        fs::remove_dir_all(&copy.dir).unwrap();
+    }
+}
+
+#[test]
+fn a_backup_on_a_full_disk() {
+    let (shop, copy) = shop_and_copy();
+    shop.load(format!("put a {}\n", "v".repeat(50_000)).as_bytes());
+    let command = format!("backup {}", copy.dir.display());
+    assert_eq!(answer(with_little_room(&shop.dir, &command)), (3, vec![]));
+    assert_eq!(fs::read_dir(copy.dir.parent().unwrap()).unwrap().count(), 0);
+}
+
 #[test]
 fn a_file_where_the_folder_should_be() {
     let shop = shop();
@@ -936,6 +1235,24 @@ fn every_sync_comes_before_the_ok() {
         steps("batch"),
         ["write minikv.data", "sync minikv.data", "ok"]
     );
+    let copy = format!("backup {}-copy", shop.dir.display());
+    let backup = [
+        "sync minikv.data",
+        "write minikv.note",
+        "sync minikv.note",
+        "sync minikv-unfinished-1",
+        "write minikv.data.new",
+        "sync minikv.data.new",
+        "rename",
+        "sync minikv-unfinished-1",
+        "sync minikv.data",
+        "sync minikv-unfinished-1",
+        "rename",
+        &above,
+    ];
+    let steps_of_backup = steps(&copy);
+    assert_eq!(steps_of_backup[..12], backup);
+    assert_eq!(steps_of_backup.last().unwrap(), "ok");
     damage(&shop, "a");
     let steps_of_repair = steps("repair");
     let repair = [

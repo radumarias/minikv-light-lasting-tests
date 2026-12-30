@@ -80,6 +80,15 @@ impl RealFolder {
         RealFolder::open(path)?.ok_or_else(|| ErrorKind::NotFound.into())
     }
 
+    /// The folder itself, and those above it, are safe after this.
+    pub fn sync_above(&self) -> io::Result<()> {
+        let full = self.path.canonicalize()?;
+        for above in full.ancestors().skip(1) {
+            sync_if_possible(above)?;
+        }
+        Ok(())
+    }
+
     /// The file with this name, if it is there, locked for one node as long as it stays open. Waits a
     /// little for somebody who has it now, like a node that is just being stopped.
     pub fn hold(&self, name: &str) -> io::Result<Option<File>> {
@@ -197,11 +206,7 @@ impl Folder for RealFolder {
     }
 
     fn sync_parents(&self) -> io::Result<()> {
-        let full = self.path.canonicalize()?;
-        for above in full.ancestors().skip(1) {
-            sync_if_possible(above)?;
-        }
-        Ok(())
+        self.sync_above()
     }
 
     fn share(&self, file: &File) -> io::Result<bool> {

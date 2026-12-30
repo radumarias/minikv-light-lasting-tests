@@ -1,6 +1,7 @@
 //! The store on a simulated disk: stops, power cuts, failures and damage, at random moments.
 
 use minikv::error::Error;
+use minikv::folder::Folder;
 use minikv::format::{State, LOG_START, PAGE, STATE_LEN};
 use minikv::store::{self, Writer, DATA, NEW_DATA, NOTE};
 use minikv_testkit::{batch_of, run, Act, Dice, Model, Seen, Sim, To, Trouble};
@@ -129,6 +130,56 @@ proptest! {
         let sim = Sim::default();
         sim.set_small_file(small_file);
         run(&sim, &acts, seed);
+    }
+
+    /// The copy is written into a folder of its own, so only that one can be half done.
+    #[test]
+    fn a_copy_is_whole_or_no_store(
+        (sim, mut model) in a_store(),
+        later: i32,
+        trouble in prop::option::of((0..14usize, any::<usize>(), any::<bool>(), 0..3usize)),
+        more in changes(),
+        seed: u64,
+    ) {
+        sim.set_clock(sim.now().saturating_add_signed(later.into()));
+        let list = store::list(&sim).unwrap().unwrap();
+        let mut copied = model.clone();
+        copied.compact(sim.now());
+        // Others go on while the copy is written.
+        let mut writer = Writer::open(&sim).unwrap();
+        writer.write(&batch_of(&sim, &more, &mut model)).unwrap();
+        writer.compact().unwrap();
+        model.compact(sim.now());
+
+        let copy = Sim::default();
+        copy.set_clock(sim.now());
+        let (mut power, mut hit) = (false, false);
+        if let Some((after, part, power_fails, what)) = trouble {
+            copy.trouble(after, [Trouble::Stop, Trouble::Fail, Trouble::Full][what], part);
+            power = power_fails;
+        }
+        let done = list.write_copy(&copy);
+        hit |= copy.had_trouble();
+        if power || done.is_ok() {
+            copy.power_cut(&mut Dice::new(seed));
+        } else {
+            copy.restart();
+        }
+        if done.is_err() {
+            prop_assert!(hit);
+            // Nothing at all is only possible under the name that no user gave.
+            if copy.all().is_empty() || everything_says_damaged(&copy) {
+                return Ok(());
+            }
+        }
+        prop_assert_eq!(Seen::read(&copy).unwrap(), copied.seen(&copy));
+        copied.check_all_ends(&copy);
+        let mut next = store::Batch::default();
+        next.del(b"no such key");
+        let mut writer = Writer::open(&copy).unwrap();
+        writer.write(&next).unwrap();
+        prop_assert_eq!(writer.writes(), copied.writes + 1);
+        prop_assert_eq!(Seen::read(&sim).unwrap(), model.seen(&sim));
     }
 
     #[test]

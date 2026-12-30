@@ -9,7 +9,7 @@ use harm::Harm;
 use libfuzzer_sys::fuzz_target;
 use minikv::error::Error;
 use minikv::folder::Folder;
-use minikv::store::{Writer, DATA};
+use minikv::store::{self, Writer, DATA};
 use minikv_testkit::{batch_of, lines_of, Model, Seen, Sim, To};
 
 #[derive(Arbitrary, Debug)]
@@ -63,6 +63,13 @@ fuzz_target!(|data: (Vec<Do>, Vec<Harm>)| {
     match read {
         Ok(there) => {
             assert_eq!(there, model.seen(&sim));
+            let copy = Sim::default();
+            copy.set_clock(sim.now());
+            let list = store::list(&sim).unwrap().unwrap();
+            list.write_copy(&copy).unwrap();
+            let mut copied = model.clone();
+            copied.compact(sim.now());
+            assert_eq!(Seen::read(&copy).unwrap(), copied.seen(&copy));
             model.check_all_ends(&sim);
         }
         Err(Error::Damaged(_)) => {

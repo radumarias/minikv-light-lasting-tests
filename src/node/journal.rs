@@ -457,6 +457,10 @@ impl Memory {
         }
     }
 
+    fn writes_up_to(&self, index: u64) -> u64 {
+        index - self.starts.partition_point(|start| start.index <= index) as u64
+    }
+
     fn last_pos(&self) -> Pos {
         Pos {
             term: self.starts.last().map_or(0, |start| start.term),
@@ -510,9 +514,12 @@ fn read<F: Folder>(file: &F::File) -> Result<(format::Checked, Memory)> {
     }
 }
 
-/// Where the value of each key is that is settled as far as this node knows. For a node that is stopped.
-pub fn settled_places<F: Folder>(file: &F::File) -> Result<BTreeMap<Vec<u8>, Place>> {
-    Ok(read::<F>(file)?.1.places)
+/// Where the value of each key is that is settled as far as this node knows, and the number of the last write
+/// among them. For a node that is stopped.
+pub fn settled_places<F: Folder>(file: &F::File) -> Result<(BTreeMap<Vec<u8>, Place>, u64)> {
+    let memory = read::<F>(file)?.1;
+    let writes = memory.writes_up_to(memory.settled);
+    Ok((memory.places, writes))
 }
 
 pub fn value_at<F: Folder>(file: &F::File, key: &[u8], place: Place) -> Result<Vec<u8>> {
@@ -653,8 +660,7 @@ impl<F: Folder> Journal<F> {
 
     /// How many entries up to this one are writes.
     pub fn writes_up_to(&self, index: u64) -> u64 {
-        let starts = &self.memory.starts;
-        index - starts.partition_point(|start| start.index <= index) as u64
+        self.memory.writes_up_to(index)
     }
 
     pub fn settled(&self) -> u64 {

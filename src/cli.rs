@@ -4,6 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, BufWriter, ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 
+use crate::backup::Place;
 use crate::error::{Doing, Error, Result};
 use crate::folder::{Folder, RealFolder};
 use crate::format::{MAX_KEY, MAX_VALUE};
@@ -15,11 +16,13 @@ const PRINTING: &str = "printing the answer";
 
 const USAGE: &str =
     "minikv <dir> put K V [ttl SECONDS] | swap K OLD NEW | del K | get K | scan | compact | repair | load | batch
+minikv <dir> backup FOLDER
 minikv <dir> node ID ADDR,ADDR,...
 K has 1 to 1024 bytes, V has 0 to 1000000 bytes, SECONDS is a whole number from 1 to 1000000000.
 swap puts NEW in place of OLD, but only if the value of K is OLD now.
 load reads lines from stdin: put K V, put K V ttl SECONDS, del K or compact.
 batch reads such lines too, but no compact, and makes all of these changes at once.
+backup makes the new FOLDER, a store of its own with what is in <dir> now.
 repair keeps the writes before the first damaged one, and puts the damaged file aside.
 node runs one node of a group of 1 to 7. ADDR is host:port, and ID is this node's place in the list,
 counted from 0.";
@@ -104,6 +107,22 @@ fn run(args: &[OsString]) -> Result<u8> {
                 let _ = writeln!(io::stderr(), "minikv: {what}");
             }
             print(&mut out, format!("ok {}\n", repaired.writes).as_bytes())?;
+            Ok(0)
+        }
+        [b"backup", target] => {
+            if target.is_empty() {
+                return Err(Error::Usage(USAGE.into()));
+            }
+            let target = OsStr::from_bytes(target);
+            let nothing = || Error::Refused("there is no store in this folder to copy".into());
+            if open(dir)?.is_none() {
+                return Err(nothing());
+            }
+            // First what is quick.
+            let place = Place::find(dir, target)?;
+            let list = read(dir, store::list)?.flatten().ok_or_else(nothing)?;
+            place.fill(&list)?;
+            print(&mut out, format!("ok {}\n", list.writes()).as_bytes())?;
             Ok(0)
         }
         [b"load"] => {
