@@ -592,6 +592,20 @@ fn list(folder: &Sim) -> Result<Pairs> {
             listed.push((key.to_vec(), value.to_vec()));
             Ok(())
         })?;
+        // `count` says the same, for some prefixes that are there and for some that aren't.
+        for (key, _) in listed.iter().chain([&(vec![], vec![])]).take(20) {
+            for len in [0, 1, 2, key.len()] {
+                let start = &key[..len.min(key.len())];
+                for prefix in [
+                    start.to_vec(),
+                    [start, b"\0"].concat(),
+                    [start, b"\xff"].concat(),
+                ] {
+                    let there = listed.iter().filter(|(key, _)| key.starts_with(&prefix));
+                    assert_eq!(list.count(&prefix), there.count(), "{prefix:?}");
+                }
+            }
+        }
     }
     assert!(listed.windows(2).all(|w| w[0].0 < w[1].0), "wrong order");
     for (key, value) in &listed {

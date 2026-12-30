@@ -12,6 +12,7 @@
 //! goes wrong there matters to it.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound;
 
 use crate::crc;
 use crate::error::{Doing, Error, Result};
@@ -166,6 +167,14 @@ impl<F: DataFile> Listing<F> {
             take(key, &(self.value_at)(&self.file, key, *place)?)?;
         }
         Ok(())
+    }
+
+    /// How many keys start with these bytes?
+    pub fn count(&self, prefix: &[u8]) -> usize {
+        let from = self
+            .places
+            .range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded));
+        from.take_while(|(key, _)| key.starts_with(prefix)).count()
     }
 
     pub fn file(&self) -> &F {

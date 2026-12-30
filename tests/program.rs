@@ -110,6 +110,40 @@ fn the_example() {
 }
 
 #[test]
+fn a_count() {
+    let shop = shop();
+    shop.load(b"put milk 1\nput milkshake 2\nput eggs 3\nput milk again\nput Milk 4\ndel Milk\n");
+    let before = fs::read(shop.data()).unwrap();
+    for (say, number) in [
+        ("count", 3),
+        ("count milk", 2),
+        ("count milks", 1),
+        ("count milkshake", 1),
+        ("count milkshakes", 0),
+        ("count mill", 0),
+        ("count Milk", 0),
+        ("count e", 1),
+        ("count z", 0),
+        // An empty one.
+        ("count ", 3),
+    ] {
+        assert_eq!(shop.say(say), ok(&format!("{number}\n")), "{say}");
+    }
+    assert_eq!(shop.run(&[b"count", &[b'm'; 1025]]), (0, b"0\n".to_vec()));
+    assert!(fs::read(shop.data()).unwrap() == before);
+
+    // Any bytes, and no key that has ended.
+    shop.run(&[b"put", b"\xff\xff \n", b"1"]);
+    shop.run(&[b"put", b"\xff", b"1", b"ttl", b"1"]);
+    assert_eq!(shop.run(&[b"count", b"\xff\xff"]), (0, b"1\n".to_vec()));
+    wait_for_change(&"2\n".to_string(), || {
+        String::from_utf8(shop.run(&[b"count", b"\xff"]).1).unwrap()
+    });
+    assert_eq!(shop.run(&[b"count", b"\xff"]), (0, b"1\n".to_vec()));
+    assert_eq!(shop.say("count"), ok("4\n"));
+}
+
+#[test]
 fn a_swap() {
     let shop = shop();
     let no = || (1, "no\n".to_string());
@@ -217,10 +251,12 @@ fn reading_makes_no_folder() {
     let shop = shop();
     assert_eq!(shop.say("get milk"), (1, "".into()));
     assert_eq!(shop.say("scan"), ok(""));
+    assert_eq!(shop.say("count"), ok("0\n"));
     assert!(!shop.dir.exists());
     fs::create_dir(&shop.dir).unwrap();
     assert_eq!(shop.say("get milk"), (1, "".into()));
     assert_eq!(shop.say("scan"), ok(""));
+    assert_eq!(shop.say("count milk"), ok("0\n"));
     assert_eq!(fs::read_dir(&shop.dir).unwrap().count(), 0);
 }
 
@@ -290,6 +326,7 @@ fn wrong_commands_do_nothing() {
         &[b"get", &long_key],
         &[b"get", b"a", b"b"],
         &[b"scan", b"a"],
+        &[b"count", b"a", b"b"],
         &[b"swap"],
         &[b"swap", b"a"],
         &[b"swap", b"a", b"b"],
@@ -570,6 +607,8 @@ fn damage_ends_with_3_and_changes_nothing() {
         "get a",
         "get x",
         "scan",
+        "count",
+        "count x",
         "put a 1",
         "del a",
         "compact",
@@ -583,7 +622,7 @@ fn damage_ends_with_3_and_changes_nothing() {
         assert_eq!(fs::read(shop.data()).unwrap(), bytes);
     }
     fs::remove_file(shop.data()).unwrap();
-    for say in ["get a", "scan", "put a 1", "load", "swap a 1 2"] {
+    for say in ["get a", "scan", "count", "put a 1", "load", "swap a 1 2"] {
         assert_eq!(shop.say(say), (3, "".into()), "{say}");
     }
 }
@@ -1094,7 +1133,15 @@ fn a_backup_on_a_full_disk() {
 fn a_file_where_the_folder_should_be() {
     let shop = shop();
     fs::write(&shop.dir, "mine").unwrap();
-    for say in ["get a", "scan", "put a 1", "load", "swap a 1 2", "repair"] {
+    for say in [
+        "get a",
+        "scan",
+        "count",
+        "put a 1",
+        "load",
+        "swap a 1 2",
+        "repair",
+    ] {
         assert_eq!(shop.say(say), (3, "".into()), "{say}");
     }
     assert_eq!(fs::read_to_string(&shop.dir).unwrap(), "mine");
@@ -1140,6 +1187,7 @@ fn a_reader_of_the_output_can_use_the_store() {
     assert_eq!(shop.load(lines.as_bytes()).0, 0);
     // The list shows one state, though somebody changes and compacts the store meanwhile.
     let list = shop.say("scan").1;
+    assert_eq!(shop.say("count").1, format!("{}\n", list.lines().count()));
     let line = r#""$MINIKV" "$S" scan | (read -r first; echo "$first"
         "$MINIKV" "$S" put zzz new >&2; "$MINIKV" "$S" compact >&2; "$MINIKV" "$S" put key1 new >&2; cat)"#;
     assert_eq!(bash(&shop, line).as_deref(), Some(&list[..]));
@@ -1345,7 +1393,7 @@ fn a_full_disk() {
 fn an_answer_that_cannot_be_printed_is_no_success() {
     let shop = shop();
     shop.say("put a 1");
-    for say in ["get a", "scan", "put b 2"] {
+    for say in ["get a", "scan", "count", "put b 2"] {
         let full = fs::OpenOptions::new()
             .write(true)
             .open("/dev/full")
@@ -1366,6 +1414,7 @@ fn a_hundred_thousand_keys() {
     assert_eq!((code, out), (0, oks(1..=100_000).into()));
     assert_eq!(shop.say("get key007919"), ok("value 1\n"));
     let list = shop.say("scan").1;
+    assert_eq!(shop.say("count").1, format!("{}\n", list.lines().count()));
     let keys: Vec<&str> = list
         .lines()
         .map(|l| l.split('\t').next().unwrap())

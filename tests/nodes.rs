@@ -941,6 +941,7 @@ fn the_folder_belongs_to_the_node() {
     writers[..7].iter().for_each(|args| refused(&group, args));
     refused(&group, &["get", "milk"]);
     refused(&group, &["scan"]);
+    refused(&group, &["count"]);
     refused(&group, &["backup", copy]);
     sleep(Duration::from_millis(1500));
     (0..3).for_each(|node| group.kill(node));
@@ -950,6 +951,8 @@ fn the_folder_belongs_to_the_node() {
     assert_eq!(group.run(0, &["get", "milk"]), quiet("2\n"));
     assert_eq!(group.run(0, &["scan"]), quiet("bread\t1\nmilk\t2\n"));
     assert_eq!(group.run(0, &["get", "x"]).0, Some(1));
+    assert_eq!(group.run(0, &["count"]), quiet("2\n"));
+    assert_eq!(group.run(0, &["count", "mi"]), quiet("1\n"));
     // The copy is an ordinary store.
     assert_eq!(group.run(0, &["backup", copy]), quiet("ok 2\n"));
     let of_copy = |args: &[&str]| {

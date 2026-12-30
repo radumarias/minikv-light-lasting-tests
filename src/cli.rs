@@ -15,11 +15,12 @@ use crate::store::{self, Batch, Writer};
 const PRINTING: &str = "printing the answer";
 
 const USAGE: &str =
-    "minikv <dir> put K V [ttl SECONDS] | swap K OLD NEW | del K | get K | scan | compact | repair | load | batch
+    "minikv <dir> put K V [ttl SECONDS] | swap K OLD NEW | del K | get K | scan | count [PREFIX] | compact | repair | load | batch
 minikv <dir> backup FOLDER
 minikv <dir> node ID ADDR,ADDR,...
 K has 1 to 1024 bytes, V has 0 to 1000000 bytes, SECONDS is a whole number from 1 to 1000000000.
 swap puts NEW in place of OLD, but only if the value of K is OLD now.
+count says how many keys start with PREFIX, or how many there are.
 load reads lines from stdin: put K V, put K V ttl SECONDS, del K or compact.
 batch reads such lines too, but no compact, and makes all of these changes at once.
 backup makes the new FOLDER, a store of its own with what is in <dir> now.
@@ -157,6 +158,8 @@ fn run(args: &[OsString]) -> Result<u8> {
             }
             Ok(0)
         }
+        [b"count"] => count(dir, b"", &mut out),
+        [b"count", prefix] => count(dir, prefix, &mut out),
         [b"node", id, list] => {
             let nodes = Nodes::parse(id, list).map_err(Error::Usage)?;
             node::run::run(dir, nodes)
@@ -233,6 +236,13 @@ fn change(
         Ok(writer.writes())
     })?;
     print(out, format!("ok {writes}\n").as_bytes())?;
+    Ok(0)
+}
+
+fn count(dir: &OsStr, prefix: &[u8], out: &mut dyn Write) -> Result<u8> {
+    let list = read(dir, store::list)?.flatten();
+    let number = list.map_or(0, |list| list.count(prefix));
+    print(out, format!("{number}\n").as_bytes())?;
     Ok(0)
 }
 
