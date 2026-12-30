@@ -88,8 +88,10 @@ fn everything_says_damaged(sim: &Sim) -> bool {
 /// A store in peace, made in some way.
 fn a_store() -> impl Strategy<Value = (Sim, Model)> {
     (prop::collection::vec(act(), 1..12), changes(), any::<u64>()).prop_map(
-        |(mut acts, last, seed)| {
-            // At the end one more change without trouble, so that nothing is left cut off.
+        |(mut acts, mut last, seed)| {
+            // At the end one more change without trouble, so that nothing is left cut off. It has to
+            // change something: see `what_was_cut_off_can_change`.
+            last.push((b"a".to_vec(), To::Del));
             acts.push(Act::Reopen);
             let sim = Sim::default();
             let mut model = run(&sim, &acts, seed);
@@ -501,4 +503,35 @@ fn an_older_value_never_comes_back() {
         }
         writer.compact().unwrap();
     }
+}
+
+/// From the review of request 3: a batch without lines leaves what was cut off behind the end of the
+/// log. Whatever happens to those bytes is no damage, and the next change goes over them.
+#[test]
+fn what_was_cut_off_can_change() {
+    let (sim, mut model) = small_store();
+    let end = sim.read(DATA).unwrap().len();
+    let mut writer = Writer::open(&sim).unwrap();
+    // The first step writes the slot once more, the second one the group.
+    sim.trouble(1, Trouble::Stop, 50);
+    let lost = [(b"lost".to_vec(), To::Put(vec![1; 100]))];
+    let batch = batch_of(&sim, &lost, &mut Model::default());
+    assert!(writer.write(&batch).is_err());
+    sim.restart();
+    let mut writer = Writer::open(&sim).unwrap();
+    writer.write(&store::Batch::default()).unwrap();
+    assert_eq!(writer.writes(), model.writes);
+    let bytes = sim.read(DATA).unwrap();
+    assert_eq!(bytes.len(), end + 50);
+    for at in end..bytes.len() {
+        let mut other = bytes.clone();
+        other[at] ^= 1;
+        for other in [other, bytes[..at].to_vec()] {
+            sim.put(DATA, other);
+            assert_eq!(Seen::read(&sim).unwrap(), model.seen(&sim));
+        }
+    }
+    let batch = batch_of(&sim, &lost, &mut model);
+    Writer::open(&sim).unwrap().write(&batch).unwrap();
+    assert_eq!(Seen::read(&sim).unwrap(), model.seen(&sim));
 }

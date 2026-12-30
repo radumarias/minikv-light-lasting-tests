@@ -304,7 +304,7 @@ impl<'r> Lines<'r> {
                     return Ok(());
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => return Err(e).doing("reading the lines for load"),
+                Err(e) => return Err(e).doing("reading the lines from stdin"),
             }
         }
     }

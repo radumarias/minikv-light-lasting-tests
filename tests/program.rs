@@ -11,6 +11,8 @@ use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use minikv::format::{State, PAGE, STATE_LEN};
+
 const PROGRAM: &str = env!("CARGO_BIN_EXE_minikv");
 
 struct Shop {
@@ -893,6 +895,10 @@ fn a_big_batch() {
         .collect();
     assert_eq!(shop.batch(lines.as_bytes()), ok("ok 20000\n"));
     assert_eq!(shop.say("scan").1.len(), 20_000 * 1000);
+    // All of it is one group, behind the one that the file was made with.
+    let head = fs::read(shop.data()).unwrap();
+    let groups = [PAGE, 2 * PAGE].map(|at| State::from_bytes(&head[at as usize..][..STATE_LEN]));
+    assert_eq!(groups.map(|state| state.unwrap().groups), [2, 1]);
     // Too many lines, and too many bytes.
     let lines = "del key00001\n".repeat(1_000_001);
     assert_eq!(shop.batch(lines.as_bytes()), (2, "".into()));
