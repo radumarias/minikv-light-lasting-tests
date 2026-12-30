@@ -76,7 +76,7 @@ fn everything_says_damaged(sim: &Sim) -> bool {
     ];
     let damaged = answers
         .iter()
-        .filter(|a| matches!(a, Err(Error::Damaged(_))))
+        .filter(|a| matches!(a, Err(Error::Damaged(_) | Error::Lost(_))))
         .count();
     if damaged == answers.len() {
         assert_eq!(sim.all(), files, "a damaged store was changed");

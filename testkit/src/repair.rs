@@ -141,15 +141,14 @@ impl History {
         }
     }
 
-    /// Does one of the slots still speak of the empty first group?
+    /// Does one of the slots still tell that the first group was empty? It does if each group behind that one
+    /// was a single write.
     fn a_slot_knows(&self, good: &[u8], bad: &[u8]) -> bool {
         self.never_compacted(good)
             && [1, 2].iter().any(|page| {
                 let slot = bad.get(page * 4096..page * 4096 + STATE_LEN);
-                slot.and_then(State::from_bytes).is_some_and(|state| {
-                    let end = self.moments[0].end as u64;
-                    (state.groups, state.writes, state.end) == (1, 0, end)
-                })
+                let state = slot.and_then(State::from_bytes);
+                state.is_some_and(|state| state.groups == state.writes + 1)
             })
     }
 

@@ -676,6 +676,35 @@ fn repair_keeps_what_is_before_the_damage() {
     }
 }
 
+/// Each line of `load` counts for itself, also after a pause and after a `compact`.
+#[test]
+fn repair_goes_back_to_any_line() {
+    let shop = shop();
+    let mut child = shop
+        .command(&[b"load"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut answers = BufReader::new(child.stdout.take().unwrap()).lines();
+    for lines in [
+        "put a 1\nput b 2\n",
+        "put a 3\ncompact\nput a 4\nput b 5\n",
+        "put a 6\nput a v-7\nput b 8\n",
+    ] {
+        stdin.write_all(lines.as_bytes()).unwrap();
+        lines
+            .lines()
+            .for_each(|_| drop(answers.next().unwrap().unwrap()));
+    }
+    drop(stdin);
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    damage(&shop, "v-7");
+    assert_eq!(repair(&shop).1, "ok 6\n");
+    assert_eq!(shop.say("scan"), ok("a\t6\nb\t5\n"));
+}
+
 #[test]
 fn repair_takes_a_batch_as_a_whole() {
     let shop = shop();
@@ -703,7 +732,15 @@ fn where_repair_can_do_nothing() {
     assert_eq!(fs::read(shop.data()).unwrap(), bytes);
     assert_eq!(names(&shop), ["minikv.data", "minikv.note"]);
     fs::remove_file(shop.data()).unwrap();
-    assert_eq!(shop.say("repair"), (3, "".into()));
+    for command in [[b"repair".as_slice()], [b"scan"]] {
+        let output = shop.command(&command).output().unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            message.contains("backup") && !message.contains("repair"),
+            "{message}"
+        );
+    }
     assert_eq!(names(&shop), ["minikv.note"]);
 }
 

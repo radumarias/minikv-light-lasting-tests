@@ -7,7 +7,9 @@ pub enum Error {
     Usage(String),
     /// What is in the folder isn't what was stored there. Exit code 3.
     Damaged(String),
-    /// The same for the folder of a node, which has to be mended in another way. Exit code 3.
+    /// The data file is gone, so there is nothing to repair. Exit code 3.
+    Lost(String),
+    /// The same as damaged for the folder of a node, which has to be mended in another way. Exit code 3.
     DamagedNode(String),
     /// This can't be done with this folder, or not now. Exit code 3.
     Refused(String),
@@ -35,6 +37,9 @@ impl fmt::Display for Error {
                 "the store is damaged: {what}. Nothing was changed. The command repair keeps the writes before \
                  the damage, or put back a backup of the folder"
             ),
+            Error::Lost(what) => {
+                write!(f, "the store is damaged: {what}. Put back a backup of the folder")
+            }
             Error::DamagedNode(what) => write!(
                 f,
                 "the files of this node are damaged: {what}. Nothing was changed. While all the other \

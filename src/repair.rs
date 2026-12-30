@@ -32,11 +32,7 @@ pub fn no_store() -> Error {
 }
 
 pub fn repair<F: Folder>(folder: &F) -> Result<Repaired> {
-    let file = match store::open_data(folder, false) {
-        Ok(file) => file.ok_or_else(no_store)?,
-        Err(Error::Damaged(what)) => return Err(hopeless(&what)),
-        Err(e) => return Err(e),
-    };
+    let file = store::open_data(folder, false)?.ok_or_else(no_store)?;
     let what = match format::check(&file, NAME, &mut |_| {}) {
         Ok(checked) => {
             // Perhaps an earlier `repair` was stopped just before the end, or a writer was.

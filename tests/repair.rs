@@ -418,16 +418,75 @@ fn a_whole_new_file_is_used() {
     drop(sim);
 }
 
+/// From the review: the first sector of the log holds the empty first group and the first writes. The slots
+/// know that there never was a `compact`, if each write was a group of its own.
+#[test]
+fn the_first_sector_is_gone() {
+    let mut history = ten(false);
+    let mut bytes = history.data();
+    bytes[LOG_START as usize..].fill(0);
+    assert!(history.damage_and_repair(bytes));
+    assert_eq!(history.model(), Model::default());
+    history.write(&[put("a", "new")], false);
+
+    // Here something may have been in it.
+    let mut compacted = ten(false);
+    compacted.compact();
+    compacted.write(&[put("a", "new")], false);
+    let mut lines = ten(true);
+    lines.write(&[put("a", "1"), put("b", "2")], true);
+    lines.write(&[put("a", "3"), put("b", "4")], true);
+    for mut history in [compacted, lines] {
+        let mut bytes = history.data();
+        bytes[LOG_START as usize..].fill(0);
+        assert!(!history.damage_and_repair(bytes));
+    }
+}
+
+/// `repair` was stopped right after the damaged file got replaced. A `load` that was waiting goes on, says
+/// `ok`, and then the power fails.
+#[test]
+fn a_waiting_writer_after_a_stopped_repair() {
+    let mut put_away = 0;
+    for after in 0..25 {
+        for seed in 0..20 {
+            let history = ten(false);
+            let sim = &history.sim;
+            let mut waiting = Writer::open(sim).unwrap();
+            let mut bytes = history.data();
+            let at = bytes.windows(7).position(|w| w == b"value 7").unwrap();
+            bytes[at] ^= 1;
+            sim.put(DATA, bytes);
+            sim.trouble(after, Trouble::Stop, 0);
+            let _ = repair(sim);
+            sim.restart();
+            if waiting.refresh().is_err() {
+                continue;
+            }
+            put_away += 1;
+            let mut batch = Batch::default();
+            batch.put(b"c", b"7", None);
+            waiting.write(&batch).unwrap();
+            sim.power_cut(&mut Dice::new(seed));
+            assert_eq!(Seen::read(sim).unwrap().writes, 7, "stopped after {after}");
+        }
+    }
+    assert!(put_away > 0);
+}
+
 #[test]
 fn a_disk_that_fails_changes_nothing() {
-    let history = ten(false);
+    let mut history = ten(false);
+    // More than what is read in one go.
+    history.write(&[put("long", &"x".repeat(900_000))], false);
     let good = history.data();
     let mut bad = good.clone();
     let at = good.windows(7).position(|w| w == b"value 7").unwrap();
     bad[at] ^= 1;
     // Also behind the damage, and also if nothing else is wrong.
+    let last = good.len() - 10;
     for bytes in [good, bad] {
-        for place in [5, 5000, at - 100, at + 100] {
+        for place in [5, 5000, at - 100, at + 100, last] {
             history.sim.put(DATA, bytes.clone());
             history.sim.set_bad_place(Some(place));
             let before = history.sim.all();
@@ -447,7 +506,7 @@ fn where_nothing_can_be_brought_back() {
     history.sim.delete(DATA);
     let before = history.sim.all();
     assert!(before.contains_key(NOTE) && !before.contains_key(REPAIRED));
-    assert!(matches!(repair(&history.sim), Err(Error::Refused(_))));
+    assert!(matches!(repair(&history.sim), Err(Error::Lost(_))));
     assert_eq!(history.sim.all(), before);
 
     let mut history = ten(true);

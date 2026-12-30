@@ -613,7 +613,8 @@ fn good_part<F: DataFile>(
     let mut before = State::EMPTY;
     // If the first group is damaged, what `compact` kept may be lost. But if there never was a `compact`,
     // that group has nothing in it, and always the same bytes. Then the next change can only be right
-    // behind exactly these.
+    // behind exactly these. Or a slot can tell: each group behind the first one raises the number of writes,
+    // so if there are as many writes as such groups, the first group had number 0, and nothing in it.
     let first = log.group(before, &mut |_| {})?;
     let first_is_right = first.is_some();
     let mut state = first.unwrap_or_else(|| {
@@ -635,7 +636,10 @@ fn good_part<F: DataFile>(
         (before, state) = (state, group.state(own.groups, own.writes));
         instead.push((own.end, group.bytes));
     }
-    let sure = first_is_right || state != first || slots.contains(&Some(first));
+    let sure = first_is_right || state != first || {
+        let started_empty = |slot: &State| slot.groups.checked_sub(1) == Some(slot.writes);
+        slots.iter().flatten().any(started_empty)
+    };
     Ok(sure.then_some(GoodPart {
         state,
         before,

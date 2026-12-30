@@ -51,7 +51,7 @@ pub(crate) fn open_data<F: Folder>(folder: &F, write: bool) -> Result<Option<F::
         return Ok(Some(file));
     }
     if folder.exists(NOTE).doing("opening the store")? {
-        return Err(Error::Damaged(format!("the file {DATA} is missing")));
+        return Err(Error::Lost(format!("the file {DATA} is missing")));
     }
     Ok(None)
 }
@@ -436,7 +436,7 @@ impl<'f, F: Folder> Writer<'f, F> {
     pub fn refresh(&mut self) -> Result<()> {
         if !self.nothing_changed().doing("reading the store")? {
             let file = open_data(self.folder, true)?
-                .ok_or_else(|| Error::Damaged(format!("the file {DATA} is missing")))?;
+                .ok_or_else(|| Error::Lost(format!("the file {DATA} is missing")))?;
             let (checked, sizes) = check_and_measure(self.folder, &file, &mut |_| {})?;
             make_name_safe(self.folder)?;
             self.log = Log::new(file, checked);
