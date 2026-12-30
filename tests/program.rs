@@ -251,13 +251,6 @@ fn load_stops_at_a_wrong_line() {
         "put a b ttl 0",
         "put a b ttl 1000000001",
         "put a b ttl 99999999999999999999999",
-        "put a b ttl ",
-        "put a b ttl 5s",
-        "put a b ttl -5",
-        "put a b ttl +5",
-        "put a b ttl 5\r",
-        "put a b ttl 5\t",
-        "put a  ttl x",
         "put  b ttl 5",
         "del a ttl 5",
         &long_del,
@@ -765,6 +758,14 @@ fn lines_with_a_time() {
         ("put i x TTL 60", "i\tx TTL 60\n"),
         ("put j x ttl", "j\tx ttl\n"),
         ("put k x ttl 5 ttl 60", "k\tx ttl 5\n"),
+        // No digits, no time.
+        ("put l x ttl 5s", "l\tx ttl 5s\n"),
+        ("put m x ttl -5", "m\tx ttl -5\n"),
+        ("put n x ttl +5", "n\tx ttl +5\n"),
+        ("put o x ttl ", "o\tx ttl \n"),
+        ("put p x ttl 5\r", "p\tx ttl 5\r\n"),
+        ("put q  ttl docs", "q\t ttl docs\n"),
+        ("put r x ttl \u{665}", "r\tx ttl \u{665}\n"),
         ("put ttl ttl ttl 60", "ttl\tttl\n"),
     ];
     let input: Vec<&str> = lines.iter().map(|l| l.0).collect();

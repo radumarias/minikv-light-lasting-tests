@@ -208,13 +208,16 @@ pub fn parse_line(line: &[u8]) -> Result<Line<'_>> {
     Ok(parsed)
 }
 
-/// Takes ` ttl SECONDS` off the end of a value. If the last word behind ` ttl ` is no right number, the
-/// line is wrong: the user rather wants that than a value that stays for ever.
+/// Takes ` ttl SECONDS` off the end of a value. Digits that aren't allowed make the line wrong. Anything
+/// else than digits is no time, but the end of the value.
 fn split_ttl(value: &[u8]) -> Result<(&[u8], Option<u64>)> {
     let last = value.iter().rposition(|&b| b == b' ').map_or(0, |i| i + 1);
+    let digits = &value[last..];
     match value[..last].strip_suffix(TTL) {
-        Some(before) => Ok((before, Some(parse_seconds(&value[last..])?))),
-        None => Ok((value, None)),
+        Some(before) if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) => {
+            Ok((before, Some(parse_seconds(digits)?)))
+        }
+        _ => Ok((value, None)),
     }
 }
 

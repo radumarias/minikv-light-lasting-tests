@@ -40,11 +40,15 @@ fn simple(line: &[u8]) -> Option<Option<(Vec<u8>, To)>> {
             let words: Vec<&[u8]> = value.split(|&b| b == b' ').collect();
             let (value, to) = match &words[..] {
                 // At least one word in front of `ttl`, which may be empty.
-                [before @ .., b"ttl", digits] if !before.is_empty() => {
+                [before @ .., b"ttl", digits]
+                    if !before.is_empty()
+                        && !digits.is_empty()
+                        && digits.iter().all(|d| (b'0'..=b'9').contains(d)) =>
+                {
                     let mut seconds = 0u64;
                     for digit in digits.iter() {
-                        let digit = (*digit as char).to_digit(10)?;
-                        seconds = seconds.saturating_mul(10).saturating_add(digit.into());
+                        let digit = (digit - b'0') as u64;
+                        seconds = seconds.saturating_mul(10).saturating_add(digit);
                     }
                     if !(1..=1_000_000_000).contains(&seconds) {
                         return None;
