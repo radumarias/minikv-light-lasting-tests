@@ -1,5 +1,46 @@
 window.MINIKV = {
  "repo": "https://github.com/radumarias/minikv-light-lasting-tests",
+ "setup": {
+  "rows": [
+   [
+    "Coding agent",
+    "asked the questions, built and tested",
+    "5, one for each step",
+    "the same in all sessions",
+    "high"
+   ],
+   [
+    "Reviewer",
+    "reviewed each change",
+    "5, one for each step",
+    "the same in all sessions",
+    "high"
+   ],
+   [
+    "The person, played by an AI",
+    "wrote the answers and approvals, for all four ways",
+    "5, one for each step",
+    "the same in all sessions",
+    "high"
+   ],
+   [
+    "Leading session",
+    "ran the final checks, repeated and sorted the mistakes, gave the points, wrote this page",
+    "1",
+    "the same in all sessions",
+    "high"
+   ],
+   [
+    "Its helpers",
+    "wrote the final checks, attacked the programs, judged the code (two judges), read the records",
+    "started inside the leading session",
+    "not recorded",
+    "not recorded"
+   ]
+  ],
+  "line": "coding agent, reviewer and played person: the same model, high effort",
+  "same": "the same, high"
+ },
  "i": 2,
  "open": 6,
  "roles": false,
